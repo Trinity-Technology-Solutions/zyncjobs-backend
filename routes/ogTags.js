@@ -32,10 +32,15 @@ async function getOgImage(job) {
     if (typeof logo !== 'string' || !logo.trim()) continue;
     try {
       const url = new URL(logo, backendUrl);
-      if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) return url.href;
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) continue;
+      if (url.hostname === 'img.logo.dev' && !url.searchParams.get('token')) continue;
+      return url.href;
     } catch {
       // Fall back to the generated job image when the stored logo URL is invalid.
     }
+  }
+  if (/^trinity technology solutions$/i.test((job.company || '').trim())) {
+    return new URL('/images/company-logos/trinity-logo.png', getPrimaryFrontendUrl()).href;
   }
   return new URL(`/og/job-image?id=${encodeURIComponent(job.id)}`, backendUrl).href;
 }
@@ -200,6 +205,12 @@ router.get(['/job-detail', '/api/job-share'], async (req, res) => {
       ? `${getPrimaryFrontendUrl()}/jobs/${job.slug}`
       : `${getPrimaryFrontendUrl()}/job-detail?id=${job.id}`;
     const redirectUrl = jobUrl;
+    const isShareRequest = req.path === '/api/job-share';
+    const backendUrl = process.env.BACKEND_URL || `http://localhost:${process.env.PORT || 5000}`;
+    const previewUrl = isShareRequest
+      ? new URL(`/api/job-share?id=${encodeURIComponent(job.id)}`, backendUrl).href
+      : jobUrl;
+    const redirectScriptUrl = JSON.stringify(redirectUrl).replace(/</g, '\\u003c');
     const pageTitle = `${jobTitle} | ZyncJobs`;
 
     const html = `
@@ -217,7 +228,7 @@ router.get(['/job-detail', '/api/job-share'], async (req, res) => {
     <!-- Open Graph / Facebook / LinkedIn -->
     <meta property="og:type" content="website">
     <meta property="og:site_name" content="ZyncJobs">
-    <meta property="og:url" content="${escapeHtml(jobUrl)}">
+    <meta property="og:url" content="${escapeHtml(previewUrl)}">
     <meta property="og:title" content="${escapeHtml(pageTitle)}">
     <meta property="og:description" content="${escapeHtml(description)}">
     <meta property="og:image" content="${escapeHtml(ogImage)}">
@@ -226,17 +237,17 @@ router.get(['/job-detail', '/api/job-share'], async (req, res) => {
     
     <!-- Twitter Card -->
     <meta name="twitter:card" content="summary_large_image">
-    <meta name="twitter:url" content="${escapeHtml(jobUrl)}">
+    <meta name="twitter:url" content="${escapeHtml(previewUrl)}">
     <meta name="twitter:title" content="${escapeHtml(pageTitle)}">
     <meta name="twitter:description" content="${escapeHtml(description)}">
     <meta name="twitter:image" content="${escapeHtml(ogImage)}">
     
     <!-- Additional meta tags -->
     <meta name="description" content="${escapeHtml(description)}">
-    <link rel="canonical" href="${escapeHtml(jobUrl)}">
+    <link rel="canonical" href="${escapeHtml(previewUrl)}">
     
     <!-- Redirect to frontend -->
-    <meta http-equiv="refresh" content="0; url=${escapeHtml(redirectUrl)}">
+    <script>window.location.replace(${redirectScriptUrl});</script>
 </head>
 <body>
     <h1>${escapeHtml(pageTitle)}</h1>
