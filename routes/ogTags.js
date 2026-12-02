@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import Job from '../models/Job.js';
+import Company from '../models/Company.js';
 import { generateJobOgImage } from '../services/ogImageGenerator.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -17,19 +18,26 @@ function getPrimaryFrontendUrl() {
   return raw.split(',')[0].trim();
 }
 
-function getOgImage(job, req) {
-  const userAgent = (req.headers['user-agent'] || '').toLowerCase();
-  const frontendUrl = getPrimaryFrontendUrl();
+const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, character => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+})[character]);
+
+async function getOgImage(job) {
   const backendUrl = process.env.BACKEND_URL || `http://localhost:${process.env.PORT || 5000}`;
+  const company = await Company.findOne({
+    where: { name: job.company || '' }, attributes: ['logo'], logging: false,
+  }).catch(() => null);
 
-  // WhatsApp crawler detection — WhatsApp prefers site favicon/icon over 1200x630 canvas
-  if (userAgent.includes('whatsapp')) {
-    return `${frontendUrl}/favicon_io/android-chrome-512x512.png`;
+  for (const logo of [company?.logo, job.companyLogo]) {
+    if (typeof logo !== 'string' || !logo.trim()) continue;
+    try {
+      const url = new URL(logo, backendUrl);
+      if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) return url.href;
+    } catch {
+      // Fall back to the generated job image when the stored logo URL is invalid.
+    }
   }
-
-  // Dynamic 1200x630 canvas for LinkedIn, Facebook, Twitter, and default social sharing
-  const jobId = job.id || job._id;
-  return `${backendUrl}/og/job-image?id=${jobId}`;
+  return new URL(`/og/job-image?id=${encodeURIComponent(job.id)}`, backendUrl).href;
 }
 
 // GET /og/job-image?id=xxx - Serves 1200x630 PNG preview image for social sharing
@@ -111,39 +119,36 @@ router.get('/jobs/:slug', async (req, res) => {
       ? descParts.join(' • ')
       : (job.description || `Job opportunity at ${company}`).replace(/<[^>]*>/g, '').substring(0, 160);
 
-    const ogImage = getOgImage(job, req);
+    const ogImage = await getOgImage(job);
     const pageTitle = `${jobTitle} at ${company} | ZyncJobs`;
 
     const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>${pageTitle}</title>
-  <meta name="description" content="${description}">
+  <title>${escapeHtml(pageTitle)}</title>
+  <meta name="description" content="${escapeHtml(description)}">
   <!-- Open Graph / Facebook -->
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="ZyncJobs">
-  <meta property="og:url" content="${jobUrl}">
-  <meta property="og:title" content="${pageTitle}">
-  <meta property="og:description" content="${description}">
-  <meta property="og:image" content="${ogImage}">
-  <meta property="og:image:secure_url" content="${ogImage}">
-  <meta property="og:image:width" content="300">
-  <meta property="og:image:height" content="300">
-  <meta property="og:image:type" content="image/png">
-  <meta property="og:image:alt" content="${pageTitle}">
+  <meta property="og:url" content="${escapeHtml(jobUrl)}">
+  <meta property="og:title" content="${escapeHtml(pageTitle)}">
+  <meta property="og:description" content="${escapeHtml(description)}">
+  <meta property="og:image" content="${escapeHtml(ogImage)}">
+  <meta property="og:image:secure_url" content="${escapeHtml(ogImage)}">
+  <meta property="og:image:alt" content="${escapeHtml(pageTitle)}">
   <!-- Twitter Card -->
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:url" content="${jobUrl}">
-  <meta name="twitter:title" content="${pageTitle}">
-  <meta name="twitter:description" content="${description}">
-  <meta name="twitter:image" content="${ogImage}">
-  <link rel="canonical" href="${jobUrl}">
+  <meta name="twitter:url" content="${escapeHtml(jobUrl)}">
+  <meta name="twitter:title" content="${escapeHtml(pageTitle)}">
+  <meta name="twitter:description" content="${escapeHtml(description)}">
+  <meta name="twitter:image" content="${escapeHtml(ogImage)}">
+  <link rel="canonical" href="${escapeHtml(jobUrl)}">
 </head>
 <body>
-  <h1>${pageTitle}</h1>
-  <p>${description}</p>
-  <a href="${jobUrl}">View Job on ZyncJobs</a>
+  <h1>${escapeHtml(pageTitle)}</h1>
+  <p>${escapeHtml(description)}</p>
+  <a href="${escapeHtml(jobUrl)}">View Job on ZyncJobs</a>
 </body>
 </html>`;
 
@@ -157,7 +162,7 @@ router.get('/jobs/:slug', async (req, res) => {
 });
 
 // GET /job-detail?id=xxx - Dynamic OG tags for job details
-router.get('/job-detail', async (req, res) => {
+router.get(['/job-detail', '/api/job-share'], async (req, res) => {
   try {
     const { id } = req.query;
     
@@ -190,7 +195,7 @@ router.get('/job-detail', async (req, res) => {
       ? descriptionParts.join(' • ')
       : (job.description || `Job opportunity at ${job.company}`).substring(0, 160);
 
-    const ogImage = getOgImage(job, req);
+    const ogImage = await getOgImage(job);
     const jobUrl = job.slug
       ? `${getPrimaryFrontendUrl()}/jobs/${job.slug}`
       : `${getPrimaryFrontendUrl()}/job-detail?id=${job.id}`;
@@ -203,44 +208,40 @@ router.get('/job-detail', async (req, res) => {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>${pageTitle}</title>
+    <title>${escapeHtml(pageTitle)}</title>
     
     <!-- Site Favicon & Icons -->
     <link rel="icon" type="image/x-icon" href="${frontendUrl}/favicon_io/favicon.ico">
-    <link rel="apple-touch-icon" href="${siteIconUrl}">
+    <link rel="apple-touch-icon" href="${escapeHtml(siteIconUrl)}">
     
     <!-- Open Graph / Facebook / LinkedIn -->
     <meta property="og:type" content="website">
     <meta property="og:site_name" content="ZyncJobs">
-    <meta property="og:url" content="${jobUrl}">
-    <meta property="og:title" content="${pageTitle}">
-    <meta property="og:description" content="${description}">
-    <meta property="og:image" content="${ogImage}">
-    <meta property="og:image:secure_url" content="${ogImage}">
-    <meta property="og:image:width" content="300">
-    <meta property="og:image:height" content="300">
-    <meta property="og:image:type" content="image/png">
-    <meta property="og:image:alt" content="${pageTitle}">
+    <meta property="og:url" content="${escapeHtml(jobUrl)}">
+    <meta property="og:title" content="${escapeHtml(pageTitle)}">
+    <meta property="og:description" content="${escapeHtml(description)}">
+    <meta property="og:image" content="${escapeHtml(ogImage)}">
+    <meta property="og:image:secure_url" content="${escapeHtml(ogImage)}">
+    <meta property="og:image:alt" content="${escapeHtml(pageTitle)}">
     
     <!-- Twitter Card -->
     <meta name="twitter:card" content="summary_large_image">
-    <meta name="twitter:url" content="${jobUrl}">
-    <meta name="twitter:title" content="${pageTitle}">
-    <meta name="twitter:description" content="${description}">
-    <meta name="twitter:image" content="${ogImage}">
+    <meta name="twitter:url" content="${escapeHtml(jobUrl)}">
+    <meta name="twitter:title" content="${escapeHtml(pageTitle)}">
+    <meta name="twitter:description" content="${escapeHtml(description)}">
+    <meta name="twitter:image" content="${escapeHtml(ogImage)}">
     
     <!-- Additional meta tags -->
-    <meta name="description" content="${description}">
-    <link rel="canonical" href="${jobUrl}">
+    <meta name="description" content="${escapeHtml(description)}">
+    <link rel="canonical" href="${escapeHtml(jobUrl)}">
     
     <!-- Redirect to frontend -->
-    <script>window.location.href = "${redirectUrl}";</script>
-    <meta http-equiv="refresh" content="0; url=${redirectUrl}">
+    <meta http-equiv="refresh" content="0; url=${escapeHtml(redirectUrl)}">
 </head>
 <body>
-    <h1>${pageTitle}</h1>
-    <p>${description}</p>
-    <a href="${jobUrl}">View Job on ZyncJobs</a>
+    <h1>${escapeHtml(pageTitle)}</h1>
+    <p>${escapeHtml(description)}</p>
+    <a href="${escapeHtml(jobUrl)}">View Job on ZyncJobs</a>
 </body>
 </html>`;
 
