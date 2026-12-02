@@ -83,12 +83,26 @@ router.get('/jobs/:slug', async (req, res) => {
     res.set('Cache-Control', 'private, no-store');
     const { slug } = req.params;
     const frontendUrl = getPrimaryFrontendUrl();
+    const isWhatsAppShare = req.query.preview === 'whatsapp';
     const userAgent = (req.headers['user-agent'] || '').toLowerCase();
     const isCrawler = /facebookexternalhit|facebot|linkedinbot|twitterbot|whatsapp|telegrambot|slackbot|discordbot|applebot|googlebot|bingbot|yandex|duckduckbot/.test(userAgent);
 
     // Regular users — serve the React SPA index.html directly
     // (nginx proxies /jobs/* to us, so we must serve the SPA ourselves)
     if (!isCrawler) {
+      // The SPA uses the public API and its existing external script dependencies.
+      const apiOrigin = new URL(process.env.BACKEND_URL || 'http://localhost:5000').origin;
+      const socketOrigin = apiOrigin.replace(/^http/, 'ws');
+      const policy = String(res.getHeader('Content-Security-Policy') || '');
+      if (policy) {
+        const scriptSources = "script-src 'self' https://cdn.tailwindcss.com https://www.googletagmanager.com https://unpkg.com";
+        const connectSources = `connect-src 'self' ${apiOrigin} ${socketOrigin} https://www.google-analytics.com`;
+        res.set('Content-Security-Policy', [
+          ...policy.split(';').filter(directive => !/^(script-src|connect-src)\s/.test(directive.trim())),
+          scriptSources,
+          connectSources,
+        ].join(';'));
+      }
       const frontendRoot = req.headers['x-frontend-root'] || '/var/www/zyncjobs-frontend/dist';
       const indexPath = path.join(frontendRoot, 'index.html');
       if (fs.existsSync(indexPath)) {
@@ -139,28 +153,32 @@ router.get('/jobs/:slug', async (req, res) => {
     const ogImage = new URL('/images/zyncjobs-og-image.png', frontendUrl).href;
     const pageTitle = [`${jobTitle} at ${company}`, location, experience].filter(Boolean).join(' - ');
 
+    const previewTitle = isWhatsAppShare ? 'ZyncJobs' : pageTitle;
+    const previewDescription = isWhatsAppShare ? '' : description;
+    const previewUrl = isWhatsAppShare ? `${jobUrl}?preview=whatsapp` : jobUrl;
+
     const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>${escapeHtml(pageTitle)}</title>
-  <meta name="description" content="${escapeHtml(description)}">
+  <title>${escapeHtml(previewTitle)}</title>
+  <meta name="description" content="${escapeHtml(previewDescription)}">
   <!-- Open Graph / Facebook -->
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="ZyncJobs">
-  <meta property="og:url" content="${escapeHtml(jobUrl)}">
-  <meta property="og:title" content="${escapeHtml(pageTitle)}">
-  <meta property="og:description" content="${escapeHtml(description)}">
+  <meta property="og:url" content="${escapeHtml(previewUrl)}">
+  <meta property="og:title" content="${escapeHtml(previewTitle)}">
+  <meta property="og:description" content="${escapeHtml(previewDescription)}">
   <meta property="og:image" content="${escapeHtml(ogImage)}">
   <meta property="og:image:secure_url" content="${escapeHtml(ogImage)}">
-  <meta property="og:image:alt" content="${escapeHtml(pageTitle)}">
+  <meta property="og:image:alt" content="${escapeHtml(previewTitle)}">
   <!-- Twitter Card -->
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:url" content="${escapeHtml(jobUrl)}">
-  <meta name="twitter:title" content="${escapeHtml(pageTitle)}">
-  <meta name="twitter:description" content="${escapeHtml(description)}">
+  <meta name="twitter:url" content="${escapeHtml(previewUrl)}">
+  <meta name="twitter:title" content="${escapeHtml(previewTitle)}">
+  <meta name="twitter:description" content="${escapeHtml(previewDescription)}">
   <meta name="twitter:image" content="${escapeHtml(ogImage)}">
-  <link rel="canonical" href="${escapeHtml(jobUrl)}">
+  <link rel="canonical" href="${escapeHtml(previewUrl)}">
 </head>
 <body>
   <h1>${escapeHtml(pageTitle)}</h1>
