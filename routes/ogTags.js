@@ -94,8 +94,13 @@ router.get('/jobs/:slug', async (req, res) => {
       if (fs.existsSync(indexPath)) {
         return res.sendFile(indexPath);
       }
-      // Fallback: redirect to frontend if index.html not found
-      return res.redirect(302, `${frontendUrl}/jobs/${slug}`);
+      // The CDN serves the deployed SPA shell from its static origin.
+      const indexUrl = new URL('/index.html', frontendUrl);
+      const index = await fetch(indexUrl, { redirect: 'error', signal: AbortSignal.timeout(5000) });
+      if (!index.ok || !index.headers.get('content-type')?.includes('text/html')) {
+        return res.status(503).send('Job page temporarily unavailable');
+      }
+      return res.type('html').send(await index.text());
     }
 
     // Social crawlers — look up job and return OG HTML
