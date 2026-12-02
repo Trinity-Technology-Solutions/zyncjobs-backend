@@ -171,7 +171,7 @@ router.get('/jobs/:slug', async (req, res) => {
 });
 
 // GET /job-detail?id=xxx - Dynamic OG tags for job details
-router.get(['/job-detail', '/api/job-share'], async (req, res) => {
+router.get(['/job-detail', '/api/job-share', '/api/linkedin-job-share', '/api/whatsapp-job-share'], async (req, res) => {
   try {
     const { id } = req.query;
     
@@ -204,21 +204,31 @@ router.get(['/job-detail', '/api/job-share'], async (req, res) => {
       ? descriptionParts.join(' • ')
       : (job.description || `Job opportunity at ${job.company}`).substring(0, 160);
 
-    const ogImage = await getOgImage(job);
+    const isLinkedInPreview = req.path === '/api/linkedin-job-share';
+    const isWhatsAppPreview = req.path === '/api/whatsapp-job-share';
+    const ogImage = isLinkedInPreview || isWhatsAppPreview
+      ? new URL('/images/zyncjobs-og-image.png', frontendUrl).href
+      : await getOgImage(job);
     const jobUrl = job.slug
       ? `${getPrimaryFrontendUrl()}/jobs/${job.slug}`
       : `${getPrimaryFrontendUrl()}/job-detail?id=${job.id}`;
     const redirectUrl = jobUrl;
-    const isShareRequest = req.path === '/api/job-share';
+    const isShareRequest = isLinkedInPreview || isWhatsAppPreview || req.path === '/api/job-share';
     const backendUrl = process.env.BACKEND_URL || `http://localhost:${process.env.PORT || 5000}`;
     const previewUrl = isShareRequest
-      ? new URL(`/api/job-share?id=${encodeURIComponent(job.id)}`, backendUrl).href
+      ? new URL(`${req.path}?id=${encodeURIComponent(job.id)}`, backendUrl).href
       : jobUrl;
+    const canonicalPreviewUrl = isLinkedInPreview
+      ? new URL(`/api/linkedin-job-share?id=${encodeURIComponent(job.id)}`, frontendUrl).href
+      : previewUrl;
     const redirectScriptUrl = JSON.stringify(redirectUrl).replace(/</g, '\\u003c');
-    const pageTitle = isShareRequest
+    const pageTitle = isWhatsAppPreview
+      ? 'ZyncJobs'
+      : isShareRequest
       ? [jobTitle, job.location, job.experienceRange || job.experienceLevel].filter(Boolean).join(' - ')
       : `${jobTitle} | ZyncJobs`;
 
+    const previewDescription = isWhatsAppPreview ? '' : description;
     const html = `
 <!DOCTYPE html>
 <html lang="en">
@@ -234,30 +244,30 @@ router.get(['/job-detail', '/api/job-share'], async (req, res) => {
     <!-- Open Graph / Facebook / LinkedIn -->
     <meta property="og:type" content="website">
     <meta property="og:site_name" content="ZyncJobs">
-    <meta property="og:url" content="${escapeHtml(previewUrl)}">
+    <meta property="og:url" content="${escapeHtml(canonicalPreviewUrl)}">
     <meta property="og:title" content="${escapeHtml(pageTitle)}">
-    <meta property="og:description" content="${escapeHtml(description)}">
+    <meta property="og:description" content="${escapeHtml(previewDescription)}">
     <meta property="og:image" content="${escapeHtml(ogImage)}">
     <meta property="og:image:secure_url" content="${escapeHtml(ogImage)}">
     <meta property="og:image:alt" content="${escapeHtml(pageTitle)}">
     
     <!-- Twitter Card -->
     <meta name="twitter:card" content="summary_large_image">
-    <meta name="twitter:url" content="${escapeHtml(previewUrl)}">
+    <meta name="twitter:url" content="${escapeHtml(canonicalPreviewUrl)}">
     <meta name="twitter:title" content="${escapeHtml(pageTitle)}">
-    <meta name="twitter:description" content="${escapeHtml(description)}">
+    <meta name="twitter:description" content="${escapeHtml(previewDescription)}">
     <meta name="twitter:image" content="${escapeHtml(ogImage)}">
     
     <!-- Additional meta tags -->
-    <meta name="description" content="${escapeHtml(description)}">
-    <link rel="canonical" href="${escapeHtml(previewUrl)}">
+    <meta name="description" content="${escapeHtml(previewDescription)}">
+    <link rel="canonical" href="${escapeHtml(canonicalPreviewUrl)}">
     
     <!-- Redirect to frontend -->
     <script>window.location.replace(${redirectScriptUrl});</script>
 </head>
 <body>
     <h1>${escapeHtml(pageTitle)}</h1>
-    <p>${escapeHtml(description)}</p>
+    <p>${escapeHtml(previewDescription)}</p>
     <a href="${escapeHtml(jobUrl)}">View Job on ZyncJobs</a>
 </body>
 </html>`;
