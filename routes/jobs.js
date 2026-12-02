@@ -781,6 +781,9 @@ router.post('/bulk', authenticateToken, maxJobsGuard, async (req, res) => {
           jobData.currency = jobData.salary.currency || jobData.currency;
           delete jobData.salary;
         }
+        if (typeof jobData.currency === 'string') {
+          jobData.currency = jobData.currency.trim().toUpperCase() || undefined;
+        }
         jobData.skills = normalizeArray(jobData.skills);
         jobData.languages = normalizeArray(jobData.languages || []);
 
@@ -983,6 +986,9 @@ router.post('/', authenticateToken, maxJobsGuard, [
       jobData.salaryMax = jobData.salary.max;
       jobData.currency = jobData.salary.currency || jobData.currency;
       delete jobData.salary;
+    }
+    if (typeof jobData.currency === 'string') {
+      jobData.currency = jobData.currency.trim().toUpperCase() || undefined;
     }
 
     // Validate salary range: maximum must be greater than or equal to minimum
@@ -1234,6 +1240,11 @@ router.put('/:id', async (req, res) => {
       updates.salaryMin = req.body.salary.min;
       updates.salaryMax = req.body.salary.max;
       if (req.body.salary.currency) updates.currency = req.body.salary.currency;
+    }
+    if (typeof updates.currency === 'string') {
+      const normalizedCurrency = updates.currency.trim().toUpperCase();
+      if (normalizedCurrency) updates.currency = normalizedCurrency;
+      else delete updates.currency;
     }
 
     // Validate salary range: maximum must be greater than or equal to minimum
