@@ -79,9 +79,10 @@ router.get('/og/job-image', async (req, res) => {
 // GET /jobs/:slug - Serve OG meta tags for social crawlers, serve React SPA for regular users
 router.get('/jobs/:slug', async (req, res) => {
   try {
+    res.vary('User-Agent');
+    res.set('Cache-Control', 'private, no-store');
     const { slug } = req.params;
     const frontendUrl = getPrimaryFrontendUrl();
-    const backendUrl = process.env.BACKEND_URL || `http://localhost:${process.env.PORT || 5000}`;
     const userAgent = (req.headers['user-agent'] || '').toLowerCase();
     const isCrawler = /facebookexternalhit|facebot|linkedinbot|twitterbot|whatsapp|telegrambot|slackbot|discordbot|applebot|googlebot|bingbot|yandex|duckduckbot/.test(userAgent);
 
@@ -99,7 +100,9 @@ router.get('/jobs/:slug', async (req, res) => {
 
     // Social crawlers — look up job and return OG HTML
     let job = await Job.findOne({ where: { slug } });
-    if (!job) job = await Job.findByPk(slug);
+    if (!job && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(slug)) {
+      job = await Job.findByPk(slug);
+    }
     if (!job) job = await Job.findOne({ where: { positionId: slug } });
 
     if (!job) {
@@ -128,8 +131,8 @@ router.get('/jobs/:slug', async (req, res) => {
       ? descParts.join(' • ')
       : (job.description || `Job opportunity at ${company}`).replace(/<[^>]*>/g, '').substring(0, 160);
 
-    const ogImage = await getOgImage(job);
-    const pageTitle = `${jobTitle} at ${company} | ZyncJobs`;
+    const ogImage = new URL('/images/zyncjobs-og-image.png', frontendUrl).href;
+    const pageTitle = [`${jobTitle} at ${company}`, location, experience].filter(Boolean).join(' - ');
 
     const html = `<!DOCTYPE html>
 <html lang="en">
@@ -162,7 +165,6 @@ router.get('/jobs/:slug', async (req, res) => {
 </html>`;
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.setHeader('Cache-Control', 'public, max-age=3600');
     res.send(html);
   } catch (error) {
     console.error('OG /jobs/:slug error:', error);
