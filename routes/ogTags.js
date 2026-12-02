@@ -31,7 +31,11 @@ async function getOgImage(job) {
   for (const logo of [company?.logo, job.companyLogo]) {
     if (typeof logo !== 'string' || !logo.trim()) continue;
     try {
-      const url = new URL(logo, backendUrl);
+      const logoUrl = logo.trim();
+      const url = new URL(logoUrl, backendUrl);
+      const frontendAsset = url.origin === new URL(backendUrl).origin &&
+        url.pathname.startsWith('/images/company-logos/');
+      if (frontendAsset) return new URL(url.pathname + url.search, getPrimaryFrontendUrl()).href;
       if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) continue;
       if (url.hostname === 'img.logo.dev' && !url.searchParams.get('token')) continue;
       return url.href;
@@ -211,7 +215,9 @@ router.get(['/job-detail', '/api/job-share'], async (req, res) => {
       ? new URL(`/api/job-share?id=${encodeURIComponent(job.id)}`, backendUrl).href
       : jobUrl;
     const redirectScriptUrl = JSON.stringify(redirectUrl).replace(/</g, '\\u003c');
-    const pageTitle = `${jobTitle} | ZyncJobs`;
+    const pageTitle = isShareRequest
+      ? [jobTitle, job.location, job.experienceRange || job.experienceLevel].filter(Boolean).join(' - ')
+      : `${jobTitle} | ZyncJobs`;
 
     const html = `
 <!DOCTYPE html>
