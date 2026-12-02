@@ -5,37 +5,32 @@ import { fileURLToPath } from 'url';
 import { Op } from 'sequelize';
 import Resume from '../models/Resume.js';
 import User from '../models/User.js';
+import { authenticateToken } from '../middleware/auth.js';
+import {
+  authorizeCandidateEmailResumeAccess,
+  isAdminRole,
+  resolveCandidateResumeByEmail,
+} from '../utils/resumeAccess.js';
 
 const router = express.Router();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const PLACEHOLDERS = ['resume_from_quick_apply', 'resume_from_profile', 'resume_uploaded'];
 
-// GET /api/resume/presigned?email= - Return proxy view URL by candidate email
-router.get('/presigned', async (req, res) => {
+// GET /api/resume/presigned?email= - Return proxy view URL by candidate email (authorized)
+router.get('/presigned', authenticateToken, async (req, res) => {
   try {
     const { email } = req.query;
     if (!email) return res.status(400).json({ error: 'email query param required' });
 
-    const resume = await Resume.findOne({
-      where: { email: { [Op.iLike]: email } },
-      order: [['createdAt', 'DESC']]
-    });
+    const access = await authorizeCandidateEmailResumeAccess(req.user, String(email));
+    if (!access.allowed) return res.status(access.status || 403).json({ error: access.error });
 
-    let fileUrl = null;
-    if (resume?.fileUrl && !PLACEHOLDERS.includes(resume.fileUrl)) {
-      fileUrl = resume.fileUrl;
-    } else {
-      const user = await User.findOne({ where: { email: { [Op.iLike]: email } } });
-      if (user?.resumeUrl && !PLACEHOLDERS.includes(user.resumeUrl)) fileUrl = user.resumeUrl;
-    }
+    const resolved = await resolveCandidateResumeByEmail(String(email));
+    if (!resolved) return res.status(404).json({ error: 'No resume found for this candidate.' });
 
-    if (!fileUrl) return res.status(404).json({ error: 'No resume found for this candidate.' });
-
-    const backendUrl = process.env.BACKEND_URL || 'http://localhost:5000';
     res.json({
-      presignedUrl: `${backendUrl}/api/resume-viewer/candidate/${encodeURIComponent(email)}/stream`,
-      downloadUrl: `${backendUrl}/api/resume-viewer/candidate/${encodeURIComponent(email)}/stream?download=1`
+      presignedUrl: `/api/resume-viewer/candidate/${encodeURIComponent(String(email))}/stream`,
+      downloadUrl: `/api/resume-viewer/candidate/${encodeURIComponent(String(email))}/stream?download=1`
     });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -43,7 +38,7 @@ router.get('/presigned', async (req, res) => {
 });
 
 // POST /api/resume/attach - Copy resume file for application
-router.post('/attach', async (req, res) => {
+router.post('/attach', authenticateToken, async (req, res) => {
   try {
     const { resumeUrl, candidateEmail, jobId } = req.body;
     
@@ -88,13 +83,21 @@ router.post('/attach', async (req, res) => {
 });
 
 // DELETE /api/resume/remove - Remove resume from view (clears DB and User record, keeps S3 file)
-router.delete('/remove', async (req, res) => {
+router.delete('/remove', authenticateToken, async (req, res) => {
   try {
     const { userId, email } = req.body;
     if (!userId && !email) return res.status(400).json({ error: 'userId or email required' });
 
-    const where = userId ? { userId } : { email };
-    const userWhere = userId ? { id: userId } : { email };
+    const isOwner =
+      isAdminRole(req.user) ||
+      (userId && req.user?.id && String(req.user.id) === String(userId)) ||
+      (email && req.user?.email && req.user.email.toLowerCase() === String(email).toLowerCase());
+    if (!isOwner) {
+      return res.status(403).json({ error: 'You do not have permission to remove this resume' });
+    }
+
+    const where = userId ? { userId } : { email: { [Op.iLike]: email } };
+    const userWhere = userId ? { id: userId } : { email: { [Op.iLike]: email } };
 
     // Remove resume rows from DB
     await Resume.destroy({ where });

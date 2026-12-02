@@ -8,6 +8,7 @@ import User from '../models/User.js';
 import { updateLastActive } from '../services/gdprRetentionScheduler.js';
 import { uploadResumeToS3, uploadTalentResumeToS3 } from '../services/s3Service.js';
 import pdfTextExtractor from '../services/pdfTextExtractor.js';
+import { MAX_DEFAULT_PDF_BYTES, pdfOnlyMulterFilter, receivePdfUpload } from '../utils/pdfValidation.js';
 
 // Skill keyword dictionary — mirrors frontend SKILL_GRAPH with full global domain coverage
 const SKILL_KEYWORDS = [
@@ -124,7 +125,7 @@ const router = express.Router();
 
 console.log('☁️ S3 storage enabled for resume uploads (bucket: zyncjobs.com)');
 
-const fileFilter = (req, file, cb) => {
+const talentFileFilter = (req, file, cb) => {
   const allowedTypes = ['.pdf', '.doc', '.docx', '.rtf', '.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tiff', '.tif'];
   const ext = path.extname(file.originalname).toLowerCase();
   allowedTypes.includes(ext) ? cb(null, true) : cb(new Error('Invalid file type. Allowed: PDF, DOC, DOCX, RTF, JPG, PNG, WebP, BMP, TIFF'));
@@ -145,38 +146,48 @@ const photoStorage = multer.diskStorage({
 
 const uploadPhoto = multer({ storage: photoStorage, fileFilter: imageFilter, limits: { fileSize: 10 * 1024 * 1024 } });
 
-const upload = multer({
+const talentUpload = multer({
   storage: multer.memoryStorage(),
-  fileFilter,
+  fileFilter: talentFileFilter,
   limits: { fileSize: 10 * 1024 * 1024 }
 });
 
-// POST /api/upload/resume — candidate resume upload → S3 resumes/ folder
-router.post('/resume', upload.single('resume'), async (req, res) => {
+const candidateResumeUpload = multer({
+  storage: multer.memoryStorage(),
+  fileFilter: pdfOnlyMulterFilter,
+  limits: { fileSize: MAX_DEFAULT_PDF_BYTES }
+});
+
+// POST /api/upload/resume — candidate PDF-only resume upload → S3 resumes/ folder
+router.post('/resume', receivePdfUpload(candidateResumeUpload.single('resume'), { maxBytes: MAX_DEFAULT_PDF_BYTES }), async (req, res) => {
   try {
-    if (!req.file) {
-      return res.status(400).json({ error: 'No file uploaded' });
+    // Resolve userId and email from verified token first, never allowing body spoofing across users
+    let resolvedUserId = null;
+    let resolvedEmail = null;
+
+    if (req.headers.authorization) {
+      const { verifyToken } = await import('../utils/jwt.js');
+      const token = req.headers.authorization.replace('Bearer ', '').trim();
+      let decoded;
+      try {
+        decoded = verifyToken(token);
+      } catch {
+        return res.status(401).json({ success: false, error: 'Invalid or expired authentication token' });
+      }
+      resolvedUserId = decoded?.userId || decoded?.id || null;
+      if (req.body.userId && resolvedUserId && String(req.body.userId) !== String(resolvedUserId)) {
+        return res.status(403).json({ success: false, error: 'Cannot upload a resume for another user' });
+      }
+      if (resolvedUserId) {
+        const user = await User.findByPk(resolvedUserId, { attributes: ['email'] });
+        resolvedEmail = user?.email || null;
+      }
+    } else if (req.body.userId || req.body.userEmail) {
+      return res.status(401).json({ success: false, error: 'Authentication required to update user resume' });
     }
 
     const fileUrl = await uploadResumeToS3(req.file.buffer, req.file.originalname);
     console.log('☁️ Resume uploaded to S3:', fileUrl);
-
-    // Resolve userId and email from token or body
-    let resolvedUserId = req.body.userId || null;
-    let resolvedEmail = req.body.userEmail || null;
-
-    if (req.headers.authorization) {
-      try {
-        const { verifyToken } = await import('../utils/jwt.js');
-        const token = req.headers.authorization.replace('Bearer ', '');
-        const decoded = verifyToken(token);
-        if (!resolvedUserId) resolvedUserId = decoded?.userId || decoded?.id || null;
-        if (!resolvedEmail && resolvedUserId) {
-          const user = await User.findByPk(resolvedUserId, { attributes: ['email'] });
-          resolvedEmail = user?.email || null;
-        }
-      } catch (_) {}
-    }
 
     const resumeData = {
       fileName: req.file.originalname,
@@ -270,7 +281,7 @@ router.post('/profile-photo', uploadPhoto.single('photo'), async (req, res) => {
 });
 
 // POST /api/upload/talent-resume — talent pool bulk upload → S3 talent-resumes/ folder
-router.post('/talent-resume', upload.single('resume'), async (req, res) => {
+router.post('/talent-resume', talentUpload.single('resume'), async (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({ error: 'No file uploaded' });

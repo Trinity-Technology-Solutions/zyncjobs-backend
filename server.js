@@ -163,7 +163,7 @@ const corsOptions = {
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Origin', 'x-file-hash'],
-  exposedHeaders: ['Content-Range', 'X-Content-Range'],
+  exposedHeaders: ['Content-Range', 'X-Content-Range', 'Content-Disposition', 'Content-Type', 'Content-Length', 'X-Resume-Filename'],
 };
 app.use(cors(corsOptions));
 
@@ -682,21 +682,28 @@ app.post('/api/admin/bulk-fetch-logos', async (req, res) => {
   }
 });
 
-// Resume parser with AI
+// Resume parser with AI (PDF-only content validated)
 app.post('/api/resume-parser/parse', async (req, res) => {
   try {
-    const { base64Data } = req.body;
+    const { base64Data, fileName } = req.body || {};
 
     if (!base64Data) {
       return res.status(400).json({ success: false, error: 'No PDF data provided' });
     }
 
-    console.log('🔍 Processing resume...');
+    const { parseBase64PdfInput } = await import('./utils/pdfValidation.js');
+    const validated = await parseBase64PdfInput(base64Data, {
+      originalName: fileName || 'resume.pdf',
+    });
+    if (!validated.valid) {
+      return res.status(validated.status || 400).json({ success: false, error: validated.error });
+    }
 
-    // Convert base64 to buffer and extract text
-    const pdfBuffer = Buffer.from(base64Data, 'base64');
+    console.log('🔍 Processing verified PDF resume...');
+
+    const pdfBuffer = validated.buffer;
     const pdfTextExtractor = (await import('./services/pdfTextExtractor.js')).default;
-    const resumeText = await pdfTextExtractor.extractTextFromBuffer(pdfBuffer);
+    const resumeText = await pdfTextExtractor.extractTextFromBuffer(pdfBuffer, 'resume.pdf');
 
     console.log('📄 Extracted text length:', resumeText.length);
 

@@ -8,88 +8,54 @@ import pdfService from '../services/pdfService.js';
 import aiService from '../services/aiService.js';
 import resumeParserService from '../services/resumeParserService.js';
 import pdfTextExtractor from '../services/pdfTextExtractor.js';
-import Resume from '../models/Resume.js';
-import User from '../models/User.js';
-import { getResumeStreamFromS3 } from '../services/s3Service.js';
+import { MAX_DEFAULT_PDF_BYTES, pdfOnlyMulterFilter, receivePdfUpload } from '../utils/pdfValidation.js';
+import {
+  authorizeCandidateEmailResumeAccess,
+  resolveCandidateResumeByEmail,
+  sendResolvedResumeResponse,
+} from '../utils/resumeAccess.js';
 
 const router = express.Router();
 
-const PLACEHOLDERS = ['resume_from_quick_apply', 'resume_from_profile', 'resume_uploaded'];
-
-// GET /api/resume/presigned?email= — stream resume inline for employer view modal
-router.get('/presigned', async (req, res) => {
+// GET /api/resume/presigned?email= — stream resume inline for authorized viewer
+router.get('/presigned', authenticateToken, async (req, res) => {
   try {
     const email = req.query.email;
     if (!email) return res.status(400).json({ error: 'email query param required' });
 
-    const resume = await Resume.findOne({
-      where: { email: { [Op.iLike]: email } },
-      order: [['createdAt', 'DESC']]
-    });
-
-    let fileUrl = null;
-    let fileName = 'resume.pdf';
-    if (resume?.fileUrl && !PLACEHOLDERS.includes(resume.fileUrl)) {
-      fileUrl = resume.fileUrl;
-      fileName = resume.fileName || fileName;
-    } else {
-      const user = await User.findOne({ where: { email: { [Op.iLike]: email } } });
-      if (user?.resumeUrl && !PLACEHOLDERS.includes(user.resumeUrl)) fileUrl = user.resumeUrl;
+    const access = await authorizeCandidateEmailResumeAccess(req.user, String(email));
+    if (!access.allowed) {
+      return res.status(access.status || 403).json({ error: access.error });
     }
 
-    if (!fileUrl) return res.status(404).json({ error: 'No resume found for this candidate.' });
+    const resolved = await resolveCandidateResumeByEmail(String(email));
+    if (!resolved) return res.status(404).json({ error: 'No resume found for this candidate.' });
 
-    const isS3 = fileUrl.includes('amazonaws.com');
-    if (isS3) {
-      const { stream, contentType, contentLength } = await getResumeStreamFromS3(fileUrl);
-      res.setHeader('Content-Type', contentType);
-      res.setHeader('Content-Disposition', `inline; filename="${fileName}"`);
-      res.setHeader('Cache-Control', 'no-store');
-      if (contentLength) res.setHeader('Content-Length', contentLength);
-      stream.on('error', () => res.end());
-      stream.pipe(res);
-    } else {
-      res.redirect(fileUrl);
-    }
+    return await sendResolvedResumeResponse(req, res, resolved, { disposition: 'inline' });
   } catch (error) {
     console.error('[RESUME_PRESIGNED] Error:', error);
-    res.status(500).json({ error: error.message });
+    if (!res.headersSent) res.status(500).json({ error: error.message });
   }
 });
 
-// GET /api/resume/proxy-download?email= — force-download resume (avoids SSL issues with dotted S3 bucket URLs)
-router.get('/proxy-download', async (req, res) => {
+// GET /api/resume/proxy-download?email= — force-download resume for authorized viewer
+router.get('/proxy-download', authenticateToken, async (req, res) => {
   try {
     const email = req.query.email;
     if (!email) return res.status(400).json({ error: 'email query param required' });
 
-    const resume = await Resume.findOne({
-      where: { email: { [Op.iLike]: email } },
-      order: [['createdAt', 'DESC']]
-    });
-
-    let fileUrl = null;
-    let fileName = 'resume.pdf';
-    if (resume?.fileUrl && !PLACEHOLDERS.includes(resume.fileUrl)) {
-      fileUrl = resume.fileUrl;
-      fileName = resume.fileName || fileName;
-    } else {
-      const user = await User.findOne({ where: { email: { [Op.iLike]: email } } });
-      if (user?.resumeUrl && !PLACEHOLDERS.includes(user.resumeUrl)) fileUrl = user.resumeUrl;
+    const access = await authorizeCandidateEmailResumeAccess(req.user, String(email));
+    if (!access.allowed) {
+      return res.status(access.status || 403).json({ error: access.error });
     }
 
-    if (!fileUrl) return res.status(404).json({ error: 'No resume found for this candidate.' });
+    const resolved = await resolveCandidateResumeByEmail(String(email));
+    if (!resolved) return res.status(404).json({ error: 'No resume found for this candidate.' });
 
-    const { stream, contentType, contentLength } = await getResumeStreamFromS3(fileUrl);
-    res.setHeader('Content-Type', contentType || 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
-    res.setHeader('Cache-Control', 'no-store');
-    if (contentLength) res.setHeader('Content-Length', contentLength);
-    stream.on('error', () => res.end());
-    stream.pipe(res);
+    return await sendResolvedResumeResponse(req, res, resolved, { disposition: 'attachment' });
   } catch (error) {
     console.error('[RESUME_PROXY_DOWNLOAD] Error:', error);
-    res.status(500).json({ error: error.message });
+    if (!res.headersSent) res.status(500).json({ error: error.message });
   }
 });
 
@@ -99,30 +65,9 @@ const processingJobs = new Map();
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 10 * 1024 * 1024 // 10MB limit
+    fileSize: MAX_DEFAULT_PDF_BYTES // 10MB limit
   },
-  fileFilter: (req, file, cb) => {
-    const allowedMimes = [
-      'application/pdf',
-      'application/msword',
-      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      'application/rtf',
-      'text/rtf',
-      'application/octet-stream',
-      'image/jpeg',
-      'image/png',
-      'image/webp',
-      'image/bmp',
-      'image/tiff',
-    ];
-    const allowedExts = ['.pdf', '.doc', '.docx', '.rtf', '.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tiff', '.tif'];
-    const ext = file.originalname ? '.' + file.originalname.split('.').pop().toLowerCase() : '';
-    if (allowedMimes.includes(file.mimetype) || allowedExts.includes(ext)) {
-      cb(null, true);
-    } else {
-      cb(new Error('Invalid file type. Allowed: PDF, DOC, DOCX, RTF, JPG, PNG, WebP, BMP, TIFF'), false);
-    }
-  }
+  fileFilter: pdfOnlyMulterFilter
 });
 
 // GET /api/resume/processing-status - Check global processing status
@@ -250,12 +195,11 @@ router.post('/enhance', authenticateToken, [
   }
 });
 
-// POST /api/resume/extract-text — Extract raw text from uploaded resume file (non-PDF fallback)
-router.post('/extract-text', upload.single('resume'), async (req, res) => {
+// POST /api/resume/extract-text — Extract raw text from uploaded PDF resume file
+router.post('/extract-text', receivePdfUpload(upload.single('resume'), { maxBytes: MAX_DEFAULT_PDF_BYTES }), async (req, res) => {
   try {
-    if (!req.file) return res.status(400).json({ success: false, error: 'No file uploaded' });
     const text = await pdfTextExtractor.extractTextFromBuffer(req.file.buffer, req.file.originalname);
-    if (!text?.trim()) return res.status(400).json({ success: false, error: 'Could not extract text from file' });
+    if (!text?.trim()) return res.status(400).json({ success: false, error: 'Could not extract text from PDF file' });
     res.json({ success: true, text });
   } catch (error) {
     console.error('[EXTRACT_TEXT] Error:', error);
@@ -306,35 +250,22 @@ router.post('/parse-profile', [
   }
 });
 
-// POST /api/resume/upload-and-parse - Upload resume file and parse it
-router.post('/upload-and-parse', upload.single('resume'), async (req, res) => {
+// POST /api/resume/upload-and-parse - Upload PDF resume file and parse it
+router.post('/upload-and-parse', receivePdfUpload(upload.single('resume'), { maxBytes: MAX_DEFAULT_PDF_BYTES }), async (req, res) => {
   try {
-    if (!req.file) {
-      return res.status(400).json({ 
-        success: false,
-        error: 'No file uploaded' 
-      });
-    }
-
-    console.log('[RESUME_UPLOAD] File received:', req.file.originalname, req.file.mimetype);
+    console.log('[RESUME_UPLOAD] Verified PDF received:', req.file.originalname, req.file.mimetype);
     
     let resumeText = '';
     
     try {
-      const ext = path.extname(req.file.originalname || '').toLowerCase();
-      if (req.file.mimetype === 'application/pdf' || ext === '.pdf') {
-        resumeText = await pdfTextExtractor.extractTextFromBuffer(req.file.buffer, req.file.originalname);
-        console.log('[RESUME_UPLOAD] Extracted PDF text, length:', resumeText.length);
-        console.log('[RESUME_UPLOAD] First 500 chars:\n', resumeText.substring(0, 500));
-      } else {
-        resumeText = await pdfTextExtractor.extractTextFromBuffer(req.file.buffer, req.file.originalname);
-        console.log('[RESUME_UPLOAD] Extracted DOC/RTF text, length:', resumeText.length);
-      }
+      resumeText = await pdfTextExtractor.extractTextFromBuffer(req.file.buffer, req.file.originalname);
+      console.log('[RESUME_UPLOAD] Extracted PDF text, length:', resumeText.length);
+      console.log('[RESUME_UPLOAD] First 500 chars:\n', resumeText.substring(0, 500));
     } catch (extractError) {
       console.error('[RESUME_UPLOAD] Text extraction failed:', extractError);
       return res.status(400).json({ 
         success: false,
-        error: 'Could not extract text from file. Please ensure the file is not corrupted.' 
+        error: 'Could not extract text from PDF file. Please ensure the file is not corrupted.' 
       });
     }
     
