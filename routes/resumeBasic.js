@@ -2,33 +2,18 @@ import express from 'express';
 import multer from 'multer';
 import { analyzeMistralResume } from '../utils/mistralResumeAI.js';
 import pdfTextExtractor from '../services/pdfTextExtractor.js';
+import { pdfOnlyMulterFilter, receivePdfUpload } from '../utils/pdfValidation.js';
 
 const router = express.Router();
+const MAX_PARSE_RESUME_BYTES = 5 * 1024 * 1024;
 
-// Configure multer for file uploads
+// Configure multer for PDF-only resume uploads
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 5 * 1024 * 1024 // 5MB limit
+    fileSize: MAX_PARSE_RESUME_BYTES // 5MB limit
   },
-  fileFilter: (req, file, cb) => {
-    const allowedTypes = [
-      'application/pdf',
-      'application/msword',
-      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      'image/jpeg',
-      'image/png',
-      'image/webp',
-      'image/bmp',
-      'image/tiff'
-    ];
-    
-    if (allowedTypes.includes(file.mimetype)) {
-      cb(null, true);
-    } else {
-      cb(new Error('Only PDF, DOC, and image files are allowed'), false);
-    }
-  }
+  fileFilter: pdfOnlyMulterFilter
 });
 
 // POST /api/resume/analyze - Mistral AI resume analysis
@@ -89,7 +74,10 @@ router.post('/parse-profile', async (req, res) => {
 // POST /api/resume/upload - Simple upload endpoint
 router.post('/upload', async (req, res) => {
   try {
-    const { fileName, fileSize, resumeText, userId } = req.body;
+    const { fileName, fileSize } = req.body;
+    if (fileName && !String(fileName).toLowerCase().endsWith('.pdf')) {
+      return res.status(400).json({ error: 'Only PDF files are allowed' });
+    }
     
     res.json({
       message: 'Resume uploaded successfully',
@@ -107,14 +95,10 @@ router.post('/upload', async (req, res) => {
   }
 });
 
-// POST /api/resume/upload-and-parse - Upload resume file and parse it
-router.post('/upload-and-parse', upload.single('resume'), async (req, res) => {
+// POST /api/resume/upload-and-parse - Upload PDF resume file and parse it
+router.post('/upload-and-parse', receivePdfUpload(upload.single('resume'), { maxBytes: MAX_PARSE_RESUME_BYTES }), async (req, res) => {
   try {
-    if (!req.file) {
-      return res.status(400).json({ success: false, error: 'No file uploaded' });
-    }
-
-    console.log('[RESUME_UPLOAD] File received:', req.file.originalname, req.file.mimetype);
+    console.log('[RESUME_UPLOAD] Verified PDF received:', req.file.originalname, req.file.mimetype);
     
     let resumeText = '';
     
@@ -124,11 +108,11 @@ router.post('/upload-and-parse', upload.single('resume'), async (req, res) => {
         req.file.originalname
       );
     } catch (extractErr) {
-      return res.status(400).json({ success: false, error: 'Could not extract text from file.' });
+      return res.status(400).json({ success: false, error: 'Could not extract text from PDF file.' });
     }
     
     if (!resumeText.trim()) {
-      return res.status(400).json({ success: false, error: 'Could not extract text from file.' });
+      return res.status(400).json({ success: false, error: 'Could not extract text from PDF file.' });
     }
     
     console.log('[RESUME_UPLOAD] Extracted text length:', resumeText.length);
@@ -143,12 +127,11 @@ router.post('/upload-and-parse', upload.single('resume'), async (req, res) => {
   }
 });
 
-// POST /api/resume/extract-text — Extract raw text from uploaded resume file (supports PDF, DOC, DOCX, images)
-router.post('/extract-text', upload.single('resume'), async (req, res) => {
+// POST /api/resume/extract-text — Extract raw text from uploaded PDF resume file
+router.post('/extract-text', receivePdfUpload(upload.single('resume'), { maxBytes: MAX_PARSE_RESUME_BYTES }), async (req, res) => {
   try {
-    if (!req.file) return res.status(400).json({ success: false, error: 'No file uploaded' });
     const text = await pdfTextExtractor.extractTextFromBuffer(req.file.buffer, req.file.originalname);
-    if (!text?.trim()) return res.status(400).json({ success: false, error: 'Could not extract text from file' });
+    if (!text?.trim()) return res.status(400).json({ success: false, error: 'Could not extract text from PDF file' });
     res.json({ success: true, text });
   } catch (error) {
     console.error('[EXTRACT_TEXT] Error:', error);

@@ -7,62 +7,42 @@ import Resume from '../models/Resume.js';
 import User from '../models/User.js';
 import { resumeModerator } from '../utils/resumeModerationAI.js';
 import { requireRole } from '../middleware/roleAuth.js';
+import { pdfOnlyMulterFilter, receivePdfUpload } from '../utils/pdfValidation.js';
 
 const router = express.Router();
+const MAX_MODERATION_PDF_BYTES = 5 * 1024 * 1024;
 
-// Configure multer for resume uploads
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
+// Buffer uploads in memory so PDF content validation runs before anything hits disk
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_MODERATION_PDF_BYTES },
+  fileFilter: pdfOnlyMulterFilter
+});
+
+// POST /api/resume/upload - Upload and moderate PDF resume
+router.post('/upload', receivePdfUpload(upload.single('resume'), { maxBytes: MAX_MODERATION_PDF_BYTES }), async (req, res) => {
+  let savedFilePath = null;
+  try {
     const uploadDir = 'uploads/resumes/';
     if (!fs.existsSync(uploadDir)) {
       fs.mkdirSync(uploadDir, { recursive: true });
     }
-    cb(null, uploadDir);
-  },
-  filename: (req, file, cb) => {
-    const uniqueName = `${Date.now()}-${Math.round(Math.random() * 1E9)}${path.extname(file.originalname)}`;
-    cb(null, uniqueName);
-  }
-});
-
-const upload = multer({ 
-  storage,
-  limits: { fileSize: 5 * 1024 * 1024 }, // 5MB limit
-  fileFilter: (req, file, cb) => {
-    const allowedTypes = [
-      'application/pdf',
-      'application/msword', 
-      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      'image/jpeg',
-      'image/png',
-      'image/webp',
-      'image/bmp',
-      'image/tiff'
-    ];
-    
-    if (allowedTypes.includes(file.mimetype)) {
-      cb(null, true);
-    } else {
-      cb(new Error('Invalid file type. Allowed: PDF, DOC, DOCX, JPG, PNG, WebP, BMP, TIFF'), false);
-    }
-  }
-});
-
-// POST /api/resume/upload - Upload and moderate resume
-router.post('/upload', upload.single('resume'), async (req, res) => {
-  try {
-    if (!req.file) {
-      return res.status(400).json({ error: 'No file uploaded' });
-    }
+    const uniqueName = `${Date.now()}-${Math.round(Math.random() * 1E9)}.pdf`;
+    savedFilePath = path.join(uploadDir, uniqueName);
+    await fs.promises.writeFile(savedFilePath, req.file.buffer);
+    req.file.filename = uniqueName;
+    req.file.path = savedFilePath;
 
     const { userId } = req.body;
     if (!userId) {
+      fs.unlinkSync(savedFilePath);
       return res.status(400).json({ error: 'User ID required' });
     }
 
     // Get user profile for comparison
-    const user = await User.findById(userId);
+    const user = await User.findByPk(userId);
     if (!user) {
+      fs.unlinkSync(savedFilePath);
       return res.status(404).json({ error: 'User not found' });
     }
 

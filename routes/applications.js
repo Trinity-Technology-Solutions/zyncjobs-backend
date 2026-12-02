@@ -18,6 +18,15 @@ import { runAutoRejection } from './aiRejectionSettings.js';
 import { getSignedResumeUrl, getResumeStreamFromS3, toSafeS3Url } from '../services/s3Service.js';
 import TeamMember from '../models/TeamMember.js';
 import { formatJobCode } from '../utils/idGenerator.js';
+import {
+  authorizeApplicationResumeAccess,
+  isAdminRole,
+  isEmployerSideRole,
+  resolveApplicationResume,
+  resolveTeamEmailsForUser,
+  sendResolvedResumeResponse,
+} from '../utils/resumeAccess.js';
+import { detectBufferMimeType, extensionForMimeType } from '../utils/pdfValidation.js';
 
 // Block Viewer role from write operations
 const blockViewer = async (req, res, next) => {
@@ -78,22 +87,8 @@ async function collectTeamEmails(ownerEmail) {
 }
 
 async function resolveResumeFileUrl(application) {
-  const resume = await Resume.findOne({
-    where: {
-      [Op.or]: [
-        ...(application.candidateId ? [{ userId: application.candidateId }] : []),
-        { email: application.candidateEmail }
-      ]
-    },
-    order: [['createdAt', 'DESC']]
-  });
-  if (resume?.fileUrl && !PLACEHOLDERS.includes(resume.fileUrl)) return toSafeS3Url(resume.fileUrl);
-
-  const user = await User.findOne({ where: { email: { [Op.iLike]: application.candidateEmail } } });
-  if (user?.resumeUrl && !PLACEHOLDERS.includes(user.resumeUrl)) return toSafeS3Url(user.resumeUrl);
-
-  if (application.resumeUrl && !PLACEHOLDERS.includes(application.resumeUrl)) return toSafeS3Url(application.resumeUrl);
-  return null;
+  const resolved = await resolveApplicationResume(application);
+  return resolved?.fileUrl || null;
 }
 
 // POST /api/applications - Submit job application (login required)
@@ -786,28 +781,54 @@ router.get('/job/:jobId/export-csv', async (req, res) => {
 });
 
 // GET /api/applications/job/:jobId/bulk-download-resumes - ZIP all resumes for a job
-router.get('/job/:jobId/bulk-download-resumes', async (req, res) => {
+router.get('/job/:jobId/bulk-download-resumes', authenticateToken, async (req, res) => {
   try {
     const { jobId } = req.params;
     if (!jobId || jobId === 'undefined' || jobId === 'null') {
       return res.status(400).json({ error: 'Valid job ID is required' });
     }
 
-    const applications = await Application.findAll({ where: { jobId }, order: [['createdAt', 'DESC']] });
+    const job = await Job.findOne({
+      where: {
+        [Op.or]: [{ id: jobId }, { positionId: jobId }]
+      }
+    });
+    if (!job) return res.status(404).json({ error: 'Job not found' });
+
+    if (!isAdminRole(req.user)) {
+      const userEmail = String(req.user?.email || '').trim().toLowerCase();
+      if (userEmail && (await isViewOnlyUser(userEmail))) {
+        return res.status(403).json({ error: 'Viewer role cannot download candidate resumes' });
+      }
+      if (!isEmployerSideRole(req.user)) {
+        return res.status(403).json({ error: 'Access denied' });
+      }
+      const teamEmails = await resolveTeamEmailsForUser(userEmail);
+      const jobOwnerEmails = [job.employerEmail, job.postedByEmail, job.assignedTo]
+        .filter(Boolean)
+        .map(e => String(e).trim().toLowerCase());
+      const authorized =
+        jobOwnerEmails.some(e => teamEmails.includes(e)) ||
+        (req.user?.id && String(job.employerId) === String(req.user.id));
+      if (!authorized) {
+        return res.status(403).json({ error: 'You do not have permission to download resumes for this job' });
+      }
+    }
+
+    const applications = await Application.findAll({ where: { jobId: job.id }, order: [['createdAt', 'DESC']] });
     if (!applications.length) return res.status(404).json({ error: 'No applications found' });
 
     const resolved = [];
     for (const app of applications) {
-      const fileUrl = await resolveResumeFileUrl(app);
-      if (fileUrl) resolved.push({ app, fileUrl });
+      const resolvedResume = await resolveApplicationResume(app);
+      if (resolvedResume?.fileUrl) resolved.push({ app, resolvedResume });
     }
     if (!resolved.length) return res.status(404).json({ error: 'No resumes available to download' });
 
-    const job = await Job.findByPk(jobId);
     const jobTitle = (job?.jobTitle || job?.title || 'job').replace(/[^a-zA-Z0-9_\- ]/g, '').replace(/\s+/g, '_');
 
     const { default: pathModule } = await import('path');
-    const { existsSync } = await import('fs');
+    const { existsSync, promises: fsPromises } = await import('fs');
 
     const archive = archiver('zip', { zlib: { level: 6 } });
 
@@ -815,22 +836,29 @@ router.get('/job/:jobId/bulk-download-resumes', async (req, res) => {
     res.setHeader('Content-Disposition', `attachment; filename="${jobTitle}_resumes.zip"`);
     archive.pipe(res);
 
-    for (const { app, fileUrl } of resolved) {
+    for (const { app, resolvedResume } of resolved) {
+      const { fileUrl, fileName } = resolvedResume;
       const safeName = (app.candidateName || 'candidate').replace(/[^a-zA-Z0-9 ]/g, '').replace(/\s+/g, '_');
-      const urlWithoutQuery = fileUrl.split('?')[0];
-      const ext = urlWithoutQuery.split('.').pop()?.toLowerCase() || 'pdf';
-      const entryName = `${safeName}_${String(app.id).slice(0, 8)}.${ext}`;
       try {
+        let buffer = null;
         if (fileUrl.includes('amazonaws.com')) {
           const { stream } = await getResumeStreamFromS3(fileUrl);
-          archive.append(stream, { name: entryName });
+          const chunks = [];
+          for await (const chunk of stream) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          buffer = Buffer.concat(chunks);
         } else {
-          const localPath = fileUrl.startsWith('/')
-            ? fileUrl
-            : pathModule.join(process.cwd(), fileUrl.replace(/^\/api/, ''));
+          const cleanPath = fileUrl.split('?')[0].replace(/^https?:\/\/[^/]+/i, '');
+          const rel = cleanPath.replace(/^\/api/, '').replace(/^\/+/, '');
+          const localPath = pathModule.join(process.cwd(), rel);
           if (existsSync(localPath)) {
-            archive.file(localPath, { name: entryName });
+            buffer = await fsPromises.readFile(localPath);
           }
+        }
+        if (buffer && buffer.length > 0) {
+          const mime = detectBufferMimeType(buffer, fileName || fileUrl);
+          const ext = extensionForMimeType(mime, '.pdf');
+          const entryName = `${safeName}_${String(app.id).slice(0, 8)}${ext}`;
+          archive.append(buffer, { name: entryName });
         }
       } catch (e) {
         console.error(`[bulk-download] Skipping ${app.id}:`, e.message);
@@ -1029,19 +1057,24 @@ router.put('/:id', [
   }
 });
 
-// GET /api/applications/:id/resume - Return proxy view URL for employer (no direct S3 URL)
-router.get('/:id/resume', async (req, res) => {
+// GET /api/applications/:id/resume - Return proxy view URL for authorized employer/candidate
+router.get('/:id/resume', authenticateToken, async (req, res) => {
   try {
     const application = await Application.findByPk(req.params.id);
     if (!application) return res.status(404).json({ error: 'Application not found' });
 
-    const fileUrl = await resolveResumeFileUrl(application);
-    if (!fileUrl) return res.status(404).json({ error: 'No resume found for this candidate.' });
+    const access = await authorizeApplicationResumeAccess(req.user, application);
+    if (!access.allowed) {
+      return res.status(access.status || 403).json({ error: access.error });
+    }
 
-    const backendUrl = process.env.BACKEND_URL || 'http://localhost:5000';
+    const resolved = await resolveApplicationResume(application);
+    if (!resolved) return res.status(404).json({ error: 'No resume found for this candidate.' });
+
     res.json({
-      presignedUrl: `${backendUrl}/api/resume-viewer/view/${application.id}`,
-      downloadUrl: `${backendUrl}/api/resume-viewer/download/${application.id}`,
+      presignedUrl: `/api/resume-viewer/view/${application.id}`,
+      downloadUrl: `/api/resume-viewer/download/${application.id}`,
+      fileName: resolved.fileName || 'resume.pdf',
       candidateName: application.candidateName
     });
   } catch (error) {
@@ -1049,30 +1082,23 @@ router.get('/:id/resume', async (req, res) => {
   }
 });
 
-// GET /api/applications/:id/resume/download - Stream resume file to employer
-router.get('/:id/resume/download', async (req, res) => {
+// GET /api/applications/:id/resume/download - Stream resume file to authorized employer/candidate
+router.get('/:id/resume/download', authenticateToken, async (req, res) => {
   try {
     const application = await Application.findByPk(req.params.id);
     if (!application) return res.status(404).json({ error: 'Application not found' });
 
-    const fileUrl = await resolveResumeFileUrl(application);
-    if (!fileUrl) return res.status(404).json({ error: 'No resume found for this candidate.' });
-
-    const fileName = fileUrl.split('/').pop() || 'resume.pdf';
-    const isS3 = fileUrl.includes('amazonaws.com');
-
-    if (isS3) {
-      const { stream, contentType, contentLength } = await getResumeStreamFromS3(fileUrl);
-      res.setHeader('Content-Type', contentType);
-      res.setHeader('Content-Disposition', `attachment; filename="${application.candidateName?.replace(/\s+/g, '_') || 'candidate'}_resume.pdf"`);
-      if (contentLength) res.setHeader('Content-Length', contentLength);
-      stream.on('error', () => res.end());
-      stream.pipe(res);
-    } else {
-      res.redirect(fileUrl);
+    const access = await authorizeApplicationResumeAccess(req.user, application);
+    if (!access.allowed) {
+      return res.status(access.status || 403).json({ error: access.error });
     }
+
+    const resolved = await resolveApplicationResume(application);
+    if (!resolved) return res.status(404).json({ error: 'No resume found for this candidate.' });
+
+    return await sendResolvedResumeResponse(req, res, resolved, { disposition: 'attachment' });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    if (!res.headersSent) res.status(500).json({ error: error.message });
   }
 });
 
