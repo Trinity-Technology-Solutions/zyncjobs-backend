@@ -4,7 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import Job from '../models/Job.js';
 import Company from '../models/Company.js';
-import { generateJobOgImage } from '../services/ogImageGenerator.js';
+import { generateJobDetailsOgImage, generateJobOgImage } from '../services/ogImageGenerator.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -66,7 +66,9 @@ router.get('/og/job-image', async (req, res) => {
       return res.status(404).send('Job not found');
     }
 
-    const imageBuffer = await generateJobOgImage(job);
+    const imageBuffer = req.query.variant === 'details'
+      ? await generateJobDetailsOgImage(job)
+      : await generateJobOgImage(job);
     res.setHeader('Content-Type', 'image/png');
     res.setHeader('Cache-Control', 'public, max-age=86400, s-maxage=86400');
     res.send(imageBuffer);
@@ -89,7 +91,7 @@ router.get('/jobs/:slug', async (req, res) => {
 
     // Regular users — serve the React SPA index.html directly
     // (nginx proxies /jobs/* to us, so we must serve the SPA ourselves)
-    if (!isCrawler) {
+    const serveJobApp = async (metadata = '') => {
       // The SPA uses the public API and its existing external script dependencies.
       const apiOrigin = new URL(process.env.BACKEND_URL || 'http://localhost:5000').origin;
       const socketOrigin = apiOrigin.replace(/^http/, 'ws');
@@ -105,19 +107,29 @@ router.get('/jobs/:slug', async (req, res) => {
       }
       const frontendRoot = req.headers['x-frontend-root'] || '/var/www/zyncjobs-frontend/dist';
       const indexPath = path.join(frontendRoot, 'index.html');
+      let shell;
       if (fs.existsSync(indexPath)) {
-        return res.sendFile(indexPath);
+        shell = await fs.promises.readFile(indexPath, 'utf8');
+      } else {
+        const indexUrl = new URL('/index.html', frontendUrl);
+        const index = await fetch(indexUrl, { redirect: 'error', signal: AbortSignal.timeout(5000) });
+        if (!index.ok || !index.headers.get('content-type')?.includes('text/html')) {
+          return res.status(503).send('Job page temporarily unavailable');
+        }
+        shell = await index.text();
       }
-      // The CDN serves the deployed SPA shell from its static origin.
-      const indexUrl = new URL('/index.html', frontendUrl);
-      const index = await fetch(indexUrl, { redirect: 'error', signal: AbortSignal.timeout(5000) });
-      if (!index.ok || !index.headers.get('content-type')?.includes('text/html')) {
-        return res.status(503).send('Job page temporarily unavailable');
-      }
-      return res.type('html').send(await index.text());
-    }
 
-    // Social crawlers — look up job and return OG HTML
+      if (metadata) {
+        shell = shell
+          .replace(/<title\b[^>]*>[\s\S]*?<\/title>/gi, '')
+          .replace(/<meta\b(?=[^>]*\b(?:property|name)=["'](?:og:[^"']+|twitter:[^"']+|description)["'])[^>]*>/gi, '')
+          .replace(/<link\b(?=[^>]*\brel=["']canonical["'])[^>]*>/gi, '')
+          .replace(/<\/head>/i, () => `${metadata}</head>`);
+      }
+      return res.type('html').send(shell);
+    };
+
+    // Resolve the job for both browser and crawler requests. — look up job and return OG HTML
     let job = await Job.findOne({ where: { slug } });
     if (!job && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(slug)) {
       job = await Job.findByPk(slug);
@@ -125,6 +137,7 @@ router.get('/jobs/:slug', async (req, res) => {
     if (!job) job = await Job.findOne({ where: { positionId: slug } });
 
     if (!job) {
+      if (!isCrawler) return await serveJobApp();
       // Job not found — serve SPA so user sees the 404 page
       const frontendRoot = req.headers['x-frontend-root'] || '/var/www/zyncjobs-frontend/dist';
       const indexPath = path.join(frontendRoot, 'index.html');
@@ -150,17 +163,17 @@ router.get('/jobs/:slug', async (req, res) => {
       ? descParts.join(' • ')
       : (job.description || `Job opportunity at ${company}`).replace(/<[^>]*>/g, '').substring(0, 160);
 
-    const ogImage = new URL('/images/zyncjobs-og-image.png', frontendUrl).href;
+    const imageOrigin = process.env.BACKEND_URL || `http://localhost:${process.env.PORT || 5000}`;
+    const ogImage = isWhatsAppShare
+      ? new URL('/images/zyncjobs-og-image.png', frontendUrl).href
+      : new URL(`/og/job-image?id=${encodeURIComponent(job.id)}&variant=details`, imageOrigin).href;
     const pageTitle = [`${jobTitle} at ${company}`, location, experience].filter(Boolean).join(' - ');
 
     const previewTitle = isWhatsAppShare ? 'ZyncJobs' : pageTitle;
     const previewDescription = isWhatsAppShare ? '' : description;
     const previewUrl = isWhatsAppShare ? `${jobUrl}?preview=whatsapp` : jobUrl;
 
-    const html = `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
+    const metadata = `
   <title>${escapeHtml(previewTitle)}</title>
   <meta name="description" content="${escapeHtml(previewDescription)}">
   <!-- Open Graph / Facebook -->
@@ -179,6 +192,15 @@ router.get('/jobs/:slug', async (req, res) => {
   <meta name="twitter:description" content="${escapeHtml(previewDescription)}">
   <meta name="twitter:image" content="${escapeHtml(ogImage)}">
   <link rel="canonical" href="${escapeHtml(previewUrl)}">
+`;
+
+    if (!isCrawler) return await serveJobApp(metadata);
+
+    const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  ${metadata}
 </head>
 <body>
   <h1>${escapeHtml(pageTitle)}</h1>

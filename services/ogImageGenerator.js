@@ -129,3 +129,22 @@ export async function generateJobOgImage(job) {
   imageCache.set(cacheKey, { buffer: finalImageBuffer, timestamp: Date.now() });
   return finalImageBuffer;
 }
+
+export async function generateJobDetailsOgImage(job) {
+  const title = String(job.jobTitle || job.title || 'Job Opportunity');
+  const titleLines = title.match(/.{1,34}(?:\s+|$)|.{1,34}/g) || [title];
+  const visibleLines = titleLines.slice(0, 3).map(line => line.trim());
+  if (titleLines.length > 3) visibleLines[2] += '?';
+  const details = [job.location, ...(Array.isArray(job.jobType) ? job.jobType : [job.jobType]),
+    job.experienceRange || job.experienceLevel].filter(Boolean).join('  ?  ');
+
+  const svg = `
+    <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+      <rect width="1200" height="630" fill="#f4f8ff"/>
+      <rect x="68" y="56" width="1064" height="518" rx="28" fill="#fff" stroke="#dbe5f4" stroke-width="2"/>
+      <text x="120" y="145" fill="#2258d7" font-family="sans-serif" font-size="30" font-weight="bold">${escapeXml(String(job.company || '').slice(0, 52))}</text>
+      ${visibleLines.map((line, index) => `<text x="120" y="${235 + index * 67}" fill="#142744" font-family="sans-serif" font-size="48" font-weight="bold">${escapeXml(line)}</text>`).join('')}
+      <text x="120" y="497" fill="#435b7a" font-family="sans-serif" font-size="27">${escapeXml(details.slice(0, 70))}</text>
+    </svg>`;
+  return sharp(Buffer.from(svg)).png().toBuffer();
+}
