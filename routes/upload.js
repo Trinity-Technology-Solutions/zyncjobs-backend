@@ -197,41 +197,31 @@ router.post('/resume', receivePdfUpload(candidateResumeUpload.single('resume'), 
       status: 'approved'
     };
 
-    if (resolvedUserId || resolvedEmail) {
-      try {
-        if (resolvedUserId) {
-          await Resume.update({ isActive: false }, { where: { userId: resolvedUserId } });
-        } else if (resolvedEmail) {
-          await Resume.update({ isActive: false }, { where: { email: resolvedEmail } });
-        }
-        await Resume.create({ userId: resolvedUserId || null, email: resolvedEmail, ...resumeData });
-        if (resolvedUserId) {
-          await User.update({ resumeUrl: fileUrl }, { where: { id: resolvedUserId } });
-          updateLastActive(resolvedUserId).catch(() => {});
+    if (resolvedUserId) {
+      await User.sequelize.transaction(async transaction => {
+        const user = await User.findByPk(resolvedUserId, { transaction, lock: transaction.LOCK.UPDATE });
+        if (!user) throw new Error('Resume owner no longer exists');
+        await Resume.update({ isActive: false }, { where: { userId: resolvedUserId }, transaction });
+        await Resume.create({ userId: resolvedUserId, email: resolvedEmail, ...resumeData }, { transaction });
+        await user.update({ resumeUrl: fileUrl }, { transaction });
+      });
+      updateLastActive(resolvedUserId).catch(() => {});
 
-          // Extract skills from resume and save to user profile
-          try {
-            const resumeText = await pdfTextExtractor.extractTextFromBuffer(
-              req.file.buffer, req.file.originalname
-            );
-            const extractedSkills = extractSkillsFromText(resumeText);
-            if (extractedSkills.length > 0) {
-              const user = await User.findByPk(resolvedUserId, { attributes: ['skills'] });
-              const existing = Array.isArray(user?.skills) ? user.skills : [];
-              const merged = [...new Set([...existing, ...extractedSkills])];
-              await User.update({ skills: merged }, { where: { id: resolvedUserId } });
-              console.log(`✅ Extracted ${extractedSkills.length} skills from resume for ${resolvedUserId}`);
-            }
-          } catch (skillErr) {
-            console.warn('⚠️ Skill extraction failed (non-critical):', skillErr.message);
-          }
+      // Extract skills from resume and save to user profile
+      try {
+        const resumeText = await pdfTextExtractor.extractTextFromBuffer(
+          req.file.buffer, req.file.originalname
+        );
+        const extractedSkills = extractSkillsFromText(resumeText);
+        if (extractedSkills.length > 0) {
+          const user = await User.findByPk(resolvedUserId, { attributes: ['skills'] });
+          const existing = Array.isArray(user?.skills) ? user.skills : [];
+          const merged = [...new Set([...existing, ...extractedSkills])];
+          await User.update({ skills: merged }, { where: { id: resolvedUserId } });
+          console.log(`✅ Extracted ${extractedSkills.length} skills from resume for ${resolvedUserId}`);
         }
-        if (resolvedEmail && !resolvedUserId) {
-          await User.update({ resumeUrl: fileUrl }, { where: { email: resolvedEmail } });
-        }
-        console.log(`✅ Resume saved to DB for ${resolvedUserId || resolvedEmail}`);
-      } catch (dbErr) {
-        console.warn('⚠️ Resume DB save failed (non-critical):', dbErr.message);
+      } catch (skillErr) {
+        console.warn('⚠️ Skill extraction failed (non-critical):', skillErr.message);
       }
     }
 

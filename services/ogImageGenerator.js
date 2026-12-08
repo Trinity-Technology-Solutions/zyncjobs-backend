@@ -148,3 +148,22 @@ export async function generateJobDetailsOgImage(job) {
     </svg>`;
   return sharp(Buffer.from(svg)).png().toBuffer();
 }
+
+let brandThumbnail;
+
+export function generateBrandThumbnail() {
+  if (!brandThumbnail) {
+    brandThumbnail = sharp(path.join(__dirname, '../public/images/zyncjobs-logo.png'))
+      .trim()
+      .resize(480, 210, { fit: 'contain', background: '#ffffff' })
+      .flatten({ background: '#ffffff' })
+      .extend({ top: 195, bottom: 195, left: 60, right: 60, background: '#ffffff' })
+      .png()
+      .toBuffer()
+      .catch(error => {
+        brandThumbnail = undefined;
+        throw error;
+      });
+  }
+  return brandThumbnail;
+}

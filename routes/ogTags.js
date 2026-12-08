@@ -1,10 +1,11 @@
 import express from 'express';
+import { Op } from 'sequelize';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import Job from '../models/Job.js';
 import Company from '../models/Company.js';
-import { generateJobDetailsOgImage, generateJobOgImage } from '../services/ogImageGenerator.js';
+import { generateBrandThumbnail, generateJobDetailsOgImage, generateJobOgImage } from '../services/ogImageGenerator.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -21,6 +22,70 @@ function getPrimaryFrontendUrl() {
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, character => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 })[character]);
+
+function buildJobPosting(job, url) {
+  const title = job.jobTitle || job.title;
+  const date = new Date(job.createdAt || NaN);
+  const deadline = job.applicationDeadline ? new Date(job.applicationDeadline) : null;
+  const country = String(job.country || '').trim();
+  const location = String(job.location || '').trim();
+  const remote = job.workSetting === 'Remote';
+  const description = [job.description, job.responsibilities, job.requirements]
+    .filter(Boolean).map(text => String(text)
+      .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+      .replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim())
+    .filter(Boolean).map(part => '<p>' + escapeHtml(part) + '</p>').join('');
+  if (!job.isActive || job.status !== 'approved' || (deadline && !(deadline.getTime() >= Date.now())) ||
+      !title || !job.company || !description || !Number.isFinite(date.getTime()) || !country || (!remote && !location)) return null;
+
+  const employmentType = {
+    'Full-time': 'FULL_TIME', 'Part-time': 'PART_TIME', Contract: 'CONTRACTOR',
+    Freelance: 'CONTRACTOR', Internship: 'INTERN', Temporary: 'TEMPORARY',
+  }[job.jobType];
+  return {
+    '@context': 'https://schema.org',
+    '@type': 'JobPosting',
+    title,
+    description,
+    datePosted: date.toISOString(),
+    url,
+    identifier: { '@type': 'PropertyValue', name: job.company, value: job.positionId || job.id },
+    hiringOrganization: { '@type': 'Organization', name: job.company },
+    ...(employmentType ? { employmentType } : {}),
+    ...(deadline ? { validThrough: deadline.toISOString() } : {}),
+    ...(remote ? {
+      jobLocationType: 'TELECOMMUTE',
+      applicantLocationRequirements: { '@type': 'Country', name: country },
+    } : {
+      jobLocation: { '@type': 'Place', address: { '@type': 'PostalAddress', addressLocality: location, addressCountry: country } },
+    }),
+  };
+}
+
+router.get('/sitemap-jobs.xml', async (_req, res) => {
+  try {
+    const jobs = await Job.findAll({
+      attributes: ['slug', 'updatedAt'],
+      where: {
+        isActive: true, status: 'approved', slug: { [Op.ne]: null },
+        [Op.or]: [{ applicationDeadline: null }, { applicationDeadline: { [Op.gte]: new Date() } }],
+      },
+      order: [['slug', 'ASC']],
+    });
+    const origin = getPrimaryFrontendUrl();
+    const entries = jobs.filter(job => job.slug).map(job => {
+      const url = new URL('/jobs/' + encodeURIComponent(job.slug), origin).href;
+      const updated = job.updatedAt ? new Date(job.updatedAt) : null;
+      const lastmod = updated && Number.isFinite(updated.getTime()) ? '<lastmod>' + updated.toISOString() + '</lastmod>' : '';
+      return '<url><loc>' + escapeHtml(url) + '</loc>' + lastmod + '</url>';
+    });
+    res.set('Cache-Control', 'public, max-age=300');
+    res.type('application/xml').send('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' + entries.join('\n') + '\n</urlset>');
+  } catch (error) {
+    console.error('Job sitemap generation failed:', error.message);
+    res.status(503).type('text').send('Job sitemap temporarily unavailable.');
+  }
+});
 
 async function getOgImage(job) {
   const backendUrl = process.env.BACKEND_URL || `http://localhost:${process.env.PORT || 5000}`;
@@ -48,6 +113,17 @@ async function getOgImage(job) {
   }
   return new URL(`/og/job-image?id=${encodeURIComponent(job.id)}`, backendUrl).href;
 }
+
+router.get('/og/zyncjobs-card-logo.png', async (_req, res) => {
+  try {
+    const image = await generateBrandThumbnail();
+    res.set('Cache-Control', 'public, max-age=86400');
+    return res.type('png').send(image);
+  } catch (error) {
+    console.error('Brand thumbnail generation failed:', error.message);
+    return res.redirect(new URL('/images/zyncjobs-og-image.png', getPrimaryFrontendUrl()).href);
+  }
+});
 
 // GET /og/job-image?id=xxx - Serves 1200x630 PNG preview image for social sharing
 router.get('/og/job-image', async (req, res) => {
@@ -91,7 +167,7 @@ router.get('/jobs/:slug', async (req, res) => {
 
     // Regular users — serve the React SPA index.html directly
     // (nginx proxies /jobs/* to us, so we must serve the SPA ourselves)
-    const serveJobApp = async (metadata = '') => {
+    const serveJobApp = async (metadata = '', initialContent = '') => {
       // The SPA uses the public API and its existing external script dependencies.
       const apiOrigin = new URL(process.env.BACKEND_URL || 'http://localhost:5000').origin;
       const socketOrigin = apiOrigin.replace(/^http/, 'ws');
@@ -126,6 +202,11 @@ router.get('/jobs/:slug', async (req, res) => {
           .replace(/<link\b(?=[^>]*\brel=["']canonical["'])[^>]*>/gi, '')
           .replace(/<\/head>/i, () => `${metadata}</head>`);
       }
+      if (initialContent && shell.includes('<!-- seo-content-start -->')) {
+        shell = shell
+          .replace(/<!-- seo-content-start -->[\s\S]*?<!-- seo-content-end -->/, () => initialContent)
+          .replace(/<noscript>[\s\S]*?<\/noscript>/i, '');
+      }
       return res.type('html').send(shell);
     };
 
@@ -137,12 +218,9 @@ router.get('/jobs/:slug', async (req, res) => {
     if (!job) job = await Job.findOne({ where: { positionId: slug } });
 
     if (!job) {
+      res.status(404);
       if (!isCrawler) return await serveJobApp();
-      // Job not found — serve SPA so user sees the 404 page
-      const frontendRoot = req.headers['x-frontend-root'] || '/var/www/zyncjobs-frontend/dist';
-      const indexPath = path.join(frontendRoot, 'index.html');
-      if (fs.existsSync(indexPath)) return res.sendFile(indexPath);
-      return res.redirect(`${frontendUrl}/job-listings`);
+      return res.type('html').send('<!doctype html><title>Job not found | ZyncJobs</title><h1>Job not found</h1><a href="/job-listings">Browse jobs</a>');
     }
 
     const jobUrl = `${frontendUrl}/jobs/${job.slug || job.id}`;
@@ -166,13 +244,17 @@ router.get('/jobs/:slug', async (req, res) => {
     const imageOrigin = process.env.BACKEND_URL || `http://localhost:${process.env.PORT || 5000}`;
     const ogImage = isWhatsAppShare
       ? new URL('/images/zyncjobs-og-image.png', frontendUrl).href
-      : new URL(`/og/job-image?id=${encodeURIComponent(job.id)}&variant=details`, imageOrigin).href;
+      : new URL('/og/zyncjobs-card-logo.png', imageOrigin).href;
     const pageTitle = [`${jobTitle} at ${company}`, location, experience].filter(Boolean).join(' - ');
 
     const previewTitle = isWhatsAppShare ? 'ZyncJobs' : pageTitle;
     const previewDescription = isWhatsAppShare ? '' : description;
     const previewUrl = isWhatsAppShare ? `${jobUrl}?preview=whatsapp` : jobUrl;
 
+    const jobPosting = isWhatsAppShare ? null : buildJobPosting(job, jobUrl);
+    const schema = jobPosting
+      ? '<script type="application/ld+json">' + JSON.stringify(jobPosting).replace(/</g, '\\u003c') + '</script>'
+      : '';
     const metadata = `
   <title>${escapeHtml(previewTitle)}</title>
   <meta name="description" content="${escapeHtml(previewDescription)}">
@@ -191,10 +273,18 @@ router.get('/jobs/:slug', async (req, res) => {
   <meta name="twitter:title" content="${escapeHtml(previewTitle)}">
   <meta name="twitter:description" content="${escapeHtml(previewDescription)}">
   <meta name="twitter:image" content="${escapeHtml(ogImage)}">
-  <link rel="canonical" href="${escapeHtml(previewUrl)}">
+  <link rel="canonical" href="${escapeHtml(jobUrl)}">
+  ${schema}
 `;
 
-    if (!isCrawler) return await serveJobApp(metadata);
+    const initialContent = [
+      '<main class="mx-auto max-w-4xl px-6 py-16">',
+      '<h1 class="text-3xl font-bold">' + escapeHtml(jobTitle) + '</h1>',
+      '<p class="mt-2 text-slate-700">' + escapeHtml([company, location, jobType].filter(Boolean).join(' | ')) + '</p>',
+      jobPosting ? '<section class="mt-4"><h2 class="font-semibold">Job description</h2>' + jobPosting.description + '</section>' : '',
+      '<a class="mt-6 inline-block text-blue-700 underline" href="/job-listings">Browse jobs</a></main>',
+    ].join('');
+    if (!isCrawler) return await serveJobApp(metadata, initialContent);
 
     const html = `<!DOCTYPE html>
 <html lang="en">
@@ -205,6 +295,7 @@ router.get('/jobs/:slug', async (req, res) => {
 <body>
   <h1>${escapeHtml(pageTitle)}</h1>
   <p>${escapeHtml(description)}</p>
+${jobPosting ? '<section><h2>Job description</h2>' + jobPosting.description + '</section>' : ''}
   <a href="${escapeHtml(jobUrl)}">View Job on ZyncJobs</a>
 </body>
 </html>`;

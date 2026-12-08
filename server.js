@@ -101,6 +101,8 @@ import multer from 'multer';
 import aiProxyRoutes from './routes/aiProxy.js';
 import submissionRoutes from './routes/submissions.js';
 import adminTrackerRoutes from './routes/adminTracker.js';
+import resumeVettingRoutes from './routes/resumeVetting.js';
+import ExternalResume from './models/ExternalResume.js';
 import adminTrackerInterviewRoutes from './routes/adminTrackerInterviews.js';
 
 const aiProxyUpload = multer({ storage: multer.memoryStorage() });
@@ -230,6 +232,12 @@ connectDB().then(async () => {
     console.log('✅ ATS models synced');
   } catch (e) {
     console.warn('⚠️ ATS model sync warning:', e.message);
+  }
+
+  try {
+    await ExternalResume.sync({ alter: false });
+  } catch (error) {
+    console.error('External resume table sync failed:', error.message);
   }
 
   // Sync the submission tracker table before serving tracker requests.
@@ -547,6 +555,7 @@ app.use('/api/contact', contactRoutes);
 app.use('/api/ai', aiRoutes);
 app.use('/api/ai-proxy', aiProxyUpload.any(), aiProxyRoutes);
 app.use('/api/submissions', submissionRoutes);
+app.use('/api/resume-vetting', resumeVettingRoutes);
 app.use('/api/admin/tracker', adminTrackerRoutes);
 app.use('/api/admin/tracker', adminTrackerInterviewRoutes);
 app.use('/api/verify', gstVerifyRoutes);

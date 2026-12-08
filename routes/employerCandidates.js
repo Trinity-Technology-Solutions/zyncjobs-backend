@@ -157,10 +157,13 @@ const router = express.Router();
 
 // GET /api/employer/recruiter-context - Full context bundle for the AI Recruiter Assistant
 // Used by the AI service: company profile + active jobs (full JD) + top ranked candidates + pipeline stats
-router.get('/recruiter-context', async (req, res) => {
+router.get('/recruiter-context', authenticateToken, requireRole(['employer']), async (req, res) => {
   try {
-    const email = String(req.query.email || '').toLowerCase().trim();
-    if (!email) return res.status(400).json({ error: 'email query param required' });
+    const email = String(req.user?.email || '').toLowerCase().trim();
+    if (!email) return res.status(403).json({ error: 'Employer identity required' });
+    if (req.query.email !== undefined && String(req.query.email).toLowerCase().trim() !== email) {
+      return res.status(403).json({ error: 'Recruiter context is limited to your account' });
+    }
 
     const employer = await User.findOne({
       where: { email: { [Op.iLike]: email } },
@@ -174,6 +177,8 @@ router.get('/recruiter-context', async (req, res) => {
       location: companyProfileRaw?.headquarters || employer?.location || null,
       size: companyProfileRaw?.companySize || null
     };
+
+    if (req.query.view === 'company') return res.json({ company });
 
     const jobs = await Job.findAll({
       where: {
@@ -339,7 +344,7 @@ router.get('/', async (req, res) => {
     
     const candidates = await User.findAll({
       where: userQuery,
-      attributes: ['id', 'name', 'email', 'phone', 'location', 'title'],
+      attributes: ['id', 'name', 'email', 'phone', 'location', 'title', 'skills', 'resumeUrl'],
       limit: 50,
       order: [['createdAt', 'DESC']]
     });
@@ -376,7 +381,8 @@ router.get('/', async (req, res) => {
         location: candidate.location || profile.location || 'Location not specified',
         title: profile.title || candidate.title || 'Software Developer',
         jobTitle: profile.title || candidate.title || 'Software Developer',
-        skills: profile.skills || [],
+        skills: [...new Set([...(Array.isArray(profile.skills) ? profile.skills : []), ...(candidate.skills || [])])],
+        hasResume: profile.profileVisibility !== 'private' && Boolean(candidate.resumeUrl || profile.resumeUrl),
         experience: profile.yearsExperience || candidate.experience || '2+ years',
         salary: candidate.salary || profile.salary || '',
         availability: candidate.availability || 'Available',
