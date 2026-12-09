@@ -27,6 +27,7 @@ const Application = sequelize.define('Application', {
     defaultValue: 'pending'
   },
   coverLetter: DataTypes.TEXT,
+  screeningAnswers: { type: DataTypes.JSONB, defaultValue: [] },
   resumeUrl: DataTypes.STRING,
   aiScore: DataTypes.INTEGER,
   aiAnalysis: DataTypes.JSONB,

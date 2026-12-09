@@ -3,6 +3,7 @@ import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
 const archiver = require('archiver');
 import { body, validationResult } from 'express-validator';
+import { collectScreeningAnswers } from '../utils/screeningQuestions.js';
 import { Op } from 'sequelize';
 import Application from '../models/Application.js';
 import Interview from '../models/Interview.js';
@@ -100,7 +101,7 @@ router.post('/', authenticateToken, [
   body('resumeUrl').notEmpty().withMessage('Resume is required')
 ], async (req, res) => {
   try {
-    console.log('📝 Application submission received:', req.body);
+    console.log('📝 Application submission received:', { jobId: req.body.jobId });
 
     // Only candidates can apply
     if (req.user.role !== 'candidate') {
@@ -143,6 +144,16 @@ router.post('/', authenticateToken, [
 
     console.log('✅ Job found:', { id: job.id, title: job.jobTitle, company: job.company });
 
+    const questions = job.postingDetails?.screeningQuestions || [];
+    const screeningAnswers = questions.length ? collectScreeningAnswers(questions, req.body.screeningAnswers) : [];
+    if (!screeningAnswers) {
+      return res.status(409).json({
+        code: 'SCREENING_REQUIRED',
+        error: 'Please answer the screening questions.',
+        questions: questions.map(({ preferred, ...question }) => question)
+      });
+    }
+
     // Sanitize employerId - must be a valid UUID or null
     const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     const safeEmployerId = job.employerId && uuidRegex.test(job.employerId) ? job.employerId : null;
@@ -170,6 +181,7 @@ router.post('/', authenticateToken, [
       employerId: safeEmployerId,
       employerEmail: job.employerEmail || job.postedBy || '',
       coverLetter: coverLetter || '',
+      screeningAnswers,
       resumeUrl: resumeUrl || '',
       isQuickApply,
       status: 'pending',

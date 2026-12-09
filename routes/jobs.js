@@ -1,6 +1,7 @@
 import express from 'express';
 import { body, validationResult } from 'express-validator';
 import multer from 'multer';
+import { normalizeScreeningQuestions } from '../utils/screeningQuestions.js';
 import Job from '../models/Job.js';
 import User from '../models/User.js';
 import Company from '../models/Company.js';
@@ -958,6 +959,11 @@ router.post('/', authenticateToken, maxJobsGuard, [
     const resolvedEmployerEmail = employerEmail;
 
     const jobData = { ...req.body };
+    if (jobData.postingDetails?.screeningQuestions !== undefined) {
+      const questions = normalizeScreeningQuestions(jobData.postingDetails.screeningQuestions);
+      if (!questions) return res.status(400).json({ error: 'Invalid screening questions.' });
+      jobData.postingDetails = { ...jobData.postingDetails, screeningQuestions: questions };
+    }
     // Strip any client-provided company/employerEmail to prevent frontend manipulation
     delete jobData.company;
     delete jobData.employerEmail;
@@ -1219,7 +1225,10 @@ router.patch('/:id/close', authenticateToken, async (req, res) => {
 });
 
 // PUT /api/jobs/:id - Update job
-router.put('/:id', async (req, res) => {
+router.put('/:id', (req, res, next) => {
+  if (req.body.postingDetails?.screeningQuestions === undefined) return next();
+  return authenticateToken(req, res, next);
+}, async (req, res) => {
   try {
     const job = await Job.findByPk(req.params.id);
     if (!job) return res.status(404).json({ error: 'Job not found' });
@@ -1273,6 +1282,21 @@ router.put('/:id', async (req, res) => {
     if (updates.goodToHaveSkills !== undefined) updates.goodToHaveSkills = normalizeArray(updates.goodToHaveSkills);
     if (updates.country) updates.country = updates.country.trim();
 
+    if (updates.postingDetails?.screeningQuestions !== undefined) {
+      const caller = (req.user?.email || '').toLowerCase();
+      const owner = (job.employerEmail || job.postedBy || '').toLowerCase();
+      const member = caller && caller !== owner && await TeamMember.findOne({
+        where: { employerId: owner, memberEmail: caller, status: 'active', role: 'Recruiter' }
+      });
+      if (!caller || (caller !== owner && !member) || await isViewOnlyUser(caller)) {
+        return res.status(403).json({ error: 'Only the posting team can edit screening questions.' });
+      }
+      const questions = normalizeScreeningQuestions(updates.postingDetails.screeningQuestions);
+      if (!questions) return res.status(400).json({ error: 'Invalid screening questions.' });
+      updates.postingDetails = { ...updates.postingDetails, screeningQuestions: questions };
+    } else if (updates.postingDetails !== undefined && job.postingDetails?.screeningQuestions) {
+      updates.postingDetails = { ...updates.postingDetails, screeningQuestions: job.postingDetails.screeningQuestions };
+    }
     await job.update(updates);
     // Re-geocode if location changed (non-blocking)
     if (updates.location) {
