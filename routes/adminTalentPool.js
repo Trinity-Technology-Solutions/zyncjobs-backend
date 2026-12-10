@@ -93,19 +93,21 @@ function sanitizeArray(arr, fieldType) {
     });
 }
 
-// Build the create payload from a parse result + file metadata
-let candidateIdCounter = 0;
-async function getNextCandidateId() {
-  const last = await TalentCandidate.findOne({
-    order: [['addedDate', 'DESC']],
-    attributes: ['candidateId']
+async function createTalentCandidate(record) {
+  const db = TalentCandidate.sequelize;
+  return db.transaction({ isolationLevel: 'READ COMMITTED' }, async transaction => {
+    // Serialize ID allocation and insertion across upload workers.
+    await db.query('LOCK TABLE talent_candidates IN SHARE ROW EXCLUSIVE MODE', { transaction });
+    const [[row]] = await db.query(
+      `SELECT COALESCE(MAX(SUBSTRING(candidate_id FROM 4)::numeric), 0)::text AS last_number
+       FROM talent_candidates
+       WHERE candidate_id ~ '^ZC-[0-9]+$'`,
+      { transaction }
+    );
+    const nextNumber = BigInt(row.last_number) + 1n;
+    const candidateId = `ZC-${String(nextNumber).padStart(6, '0')}`;
+    return TalentCandidate.create({ ...record, candidateId }, { transaction });
   });
-  if (last?.candidateId) {
-    const num = parseInt(last.candidateId.replace('ZC-', ''), 10);
-    if (!isNaN(num)) candidateIdCounter = num;
-  }
-  candidateIdCounter++;
-  return `ZC-${String(candidateIdCounter).padStart(6, '0')}`;
 }
 
 function candidateRecordFromParsed(parsed, { fileName, fileUrl, fileSize = 0 }) {
@@ -138,11 +140,8 @@ function candidateRecordFromParsed(parsed, { fileName, fileUrl, fileSize = 0 }) 
   
   const ok = !!(name || email);
 
-  const candidateId = `ZC-PENDING`;
-
   return {
     id: `tp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-    candidateId,
     name,
     email,
     phone,
@@ -317,8 +316,7 @@ router.post('/upload', authenticateToken, requireRole(['admin', 'recruiter']), u
       const parsed = await resumeParser.parseResumeToProfile(text);
       parsed.rawText = text;
       const record = candidateRecordFromParsed(parsed, { fileName, fileUrl: s3Url, fileSize: size });
-      record.candidateId = await getNextCandidateId();
-      const candidate = await TalentCandidate.create(record);
+      const candidate = await createTalentCandidate(record);
       await saveCandidateSkills(candidate.id, parsed.skills);
       processingState.processed++;
       processingState.success++;
@@ -344,8 +342,7 @@ router.post('/upload', authenticateToken, requireRole(['admin', 'recruiter']), u
       const parsed = await resumeParser.parseResumeToProfile(text);
       parsed.rawText = text;
       const record = candidateRecordFromParsed(parsed, { fileName: file.originalname, fileUrl, fileSize: file.size });
-      record.candidateId = await getNextCandidateId();
-      const candidate = await TalentCandidate.create(record);
+      const candidate = await createTalentCandidate(record);
       await saveCandidateSkills(candidate.id, parsed.skills);
       processingState.processed++;
       processingState.success++;
