@@ -84,7 +84,7 @@ export function resumeEvidence(value, source, kind) {
 
 const employmentHeading = /^(?:work experience|professional experience|experience|employment(?: history)?|work history|career history)$/i;
 const projectsHeading = /^(?:(?:(?:key|selected|personal|academic|technical|professional) )?projects?|project experience|project work)$/i;
-const otherHeading = /^(?:(?:technical |core |soft )?skills|education(?: details)?|languages|internships?|summary|professional summary|career objective|contact(?: information| details)?|references|interests|declaration|additional information)$/i;
+const otherHeading = /^(?:(?:technical |core |soft )?skills|education(?: details)?|languages|internships?(?:\s+(?:experience|training|history))?|industrial training|summary|professional summary|career objective|contact(?: information| details)?|references|interests|declaration|additional information)$/i;
 const accomplishmentHeading = /^(certifications?|certificates?|licenses?|awards?|honou?rs?|recognitions?|(?:academic )?achievements?|accomplishments?|competitions?|hackathons?|workshops?|publications?|conferences?|research papers?)(?:\s*(?:,|\/|&|\band\b)\s*(?:certifications?|certificates?|licenses?|awards?|honou?rs?|recognitions?|(?:academic )?achievements?|accomplishments?|competitions?|hackathons?|workshops?|publications?|conferences?|research papers?))*$/i;
 const headingText = line => line.trim().replace(/^[#*\s]+|[:*\s]+$/g, '');
 export const isProjectHeading = line => projectsHeading.test(headingText(line));
@@ -135,6 +135,20 @@ function verifyProjectSections(data, lines) {
 
   for (const [kind, entries] of sections) {
     const list = data[kind];
+    if (kind === 'publications') {
+      const publicationText = normalizeSectionText(entries.join(' '));
+      const verified = list.filter(item => item.name && containsSectionIdentity(publicationText, normalizeSectionText(item.name)))
+        .map(item => {
+          const descriptions = item.descriptions.filter(value => containsSectionIdentity(publicationText, normalizeSectionText(value)));
+          return { ...item, descriptions, description: descriptions.join('\n') };
+        });
+      data[kind] = verified.length ? verified : [{
+        name: entries[0],
+        description: entries.slice(1).join(' '),
+        descriptions: entries.length > 1 ? [entries.slice(1).join(' ')] : [],
+      }];
+      continue;
+    }
     for (const entry of entries) {
       if (entry.length > 250 || /^(?:publication link|https?:\/\/)/i.test(entry)) continue;
       let name = entry;

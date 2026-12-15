@@ -12,7 +12,7 @@ const MAX_LABELED_TEXT = 12000; // chars of labeled text sent to the AI
 const SECTION_HEADINGS = [
   { re: /^(summary|professional summary|profile|career summary|objective|career objective|about me|personal profile)$/i, name: 'SUMMARY' },
   { re: /^(work experience|professional experience|experience|employment history|work history|employment|career history|work)$/i, name: 'EXPERIENCE' },
-  { re: /^(internships?|internship training|industrial training|training|teaching experience)$/i, name: 'INTERNSHIPS' },
+  { re: /^(internships?(?: experience| training| history)?|industrial training|training|teaching experience)$/i, name: 'INTERNSHIPS' },
   { re: /^(education|academic qualifications?|academic background|academic details|qualifications?|educational qualification)$/i, name: 'EDUCATION' },
   { re: /^(technical skills|skills|skills summary|core skills|key skills|technologies|tech stack|skills[\s&/]+technologies)$/i, name: 'SKILLS' },
   { re: /^(key projects?|selected projects?|technical projects?|projects?|academic projects?|personal projects?|major projects?|project work)$/i, name: 'PROJECTS' },
@@ -429,7 +429,7 @@ export class ResumeParserAI {
       /^[\w-]+\.(com|in|io|dev|org|net|me|co)\b/i.test(l);
 
     // Section extractor helper
-    const NEXT_SECTION = /^(experience|work experience|employment|work history|education|academic|skills|technical skills|projects|certifications|awards|languages|interests|references|contact|internship|training|summary|objective|profile|about|extra.curricular|extracurricular|hackathons|short courses|competitions|workshops|volunteer|publications|research)s?$/i;
+    const NEXT_SECTION = /^(experience|work experience|employment|work history|education|academic|skills|technical skills|projects|certifications|awards|languages|interests|references|contact|internships?(?: experience| training| history)?|training|summary|objective|profile|about|extra.curricular|extracurricular|hackathons|short courses|competitions|workshops|volunteer|publications|research)s?$/i;
     const extractSection = (headingRe) => {
       const idx = lines.findIndex(l => headingRe.test(l));
       if (idx < 0) return [];
@@ -491,7 +491,7 @@ export class ResumeParserAI {
     // Work experiences
     const workExperiences = parseJobBlocks(extractSection(/^(work\s+)?(experience|employment|history)$/i));
     // Internships
-    const internships = parseJobBlocks(extractSection(/^(internships?|industrial training|training)$/i));
+    const internships = parseJobBlocks(extractSection(/^(internships?(?: experience| training| history)?|industrial training|training)$/i));
 
     // Education — handles pipe format "Degree | School | Year | Score" and separate lines
     const eduLines = extractSection(/^education/i);
