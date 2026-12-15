@@ -23,20 +23,24 @@ const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, character =>
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 })[character]);
 
-function buildJobPosting(job, url) {
+function getPublicSiteOrigin() {
+  const url = new URL(getPrimaryFrontendUrl());
+  return /^(www\.)?zyncjobs\.com$/i.test(url.hostname) ? 'https://www.zyncjobs.com' : url.origin;
+}
+
+const jobText = value => String(value || '')
+  .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+  .replace(/<[^>]+>/g, ' ')
+  .replace(/\s+/g, ' ').trim();
+
+function buildJobPosting(job, url, description) {
   const title = job.jobTitle || job.title;
   const date = new Date(job.createdAt || NaN);
   const deadline = job.applicationDeadline ? new Date(job.applicationDeadline) : null;
   const country = String(job.country || '').trim();
   const location = String(job.location || '').trim();
-  const remote = job.workSetting === 'Remote';
-  const description = [job.description, job.responsibilities, job.requirements]
-    .filter(Boolean).map(text => String(text)
-      .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
-      .replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim())
-    .filter(Boolean).map(part => '<p>' + escapeHtml(part) + '</p>').join('');
-  if (!job.isActive || job.status !== 'approved' || (deadline && !(deadline.getTime() >= Date.now())) ||
-      !title || !job.company || !description || !Number.isFinite(date.getTime()) || !country || (!remote && !location)) return null;
+  const remote = /^remote$/i.test(String(job.workSetting || '').trim());
+  if (!title || !job.company || !description || !Number.isFinite(date.getTime()) || !country || (!remote && !location)) return null;
 
   const employmentType = {
     'Full-time': 'FULL_TIME', 'Part-time': 'PART_TIME', Contract: 'CONTRACTOR',
@@ -72,7 +76,7 @@ router.get('/sitemap-jobs.xml', async (_req, res) => {
       },
       order: [['slug', 'ASC']],
     });
-    const origin = getPrimaryFrontendUrl();
+    const origin = getPublicSiteOrigin();
     const entries = jobs.filter(job => job.slug).map(job => {
       const url = new URL('/jobs/' + encodeURIComponent(job.slug), origin).href;
       const updated = job.updatedAt ? new Date(job.updatedAt) : null;
@@ -160,7 +164,7 @@ router.get('/jobs/:slug', async (req, res) => {
     res.vary('User-Agent');
     res.set('Cache-Control', 'private, no-store');
     const { slug } = req.params;
-    const frontendUrl = getPrimaryFrontendUrl();
+    const frontendUrl = getPublicSiteOrigin();
     const isWhatsAppShare = req.query.preview === 'whatsapp';
     const userAgent = (req.headers['user-agent'] || '').toLowerCase();
     const isCrawler = /facebookexternalhit|facebot|linkedinbot|twitterbot|whatsapp|telegrambot|slackbot|discordbot|applebot|googlebot|bingbot|yandex|duckduckbot/.test(userAgent);
@@ -181,7 +185,7 @@ router.get('/jobs/:slug', async (req, res) => {
           connectSources,
         ].join(';'));
       }
-      const frontendRoot = req.headers['x-frontend-root'] || '/var/www/zyncjobs-frontend/dist';
+      const frontendRoot = process.env.FRONTEND_DIST_DIR || '/var/www/zyncjobs-frontend/dist';
       const indexPath = path.join(frontendRoot, 'index.html');
       let shell;
       if (fs.existsSync(indexPath)) {
@@ -217,29 +221,26 @@ router.get('/jobs/:slug', async (req, res) => {
     }
     if (!job) job = await Job.findOne({ where: { positionId: slug } });
 
-    if (!job) {
-      res.status(404);
+    const deadline = job?.applicationDeadline ? new Date(job.applicationDeadline).getTime() : Infinity;
+    if (!job?.isActive || job.status !== 'approved' || !(deadline >= Date.now())) {
+      res.status(404).set('X-Robots-Tag', 'noindex');
       if (!isCrawler) return await serveJobApp();
       return res.type('html').send('<!doctype html><title>Job not found | ZyncJobs</title><h1>Job not found</h1><a href="/job-listings">Browse jobs</a>');
     }
 
-    const jobUrl = `${frontendUrl}/jobs/${job.slug || job.id}`;
+    const canonicalSlug = job.slug || job.id;
+    const jobUrl = new URL('/jobs/' + encodeURIComponent(canonicalSlug), frontendUrl).href;
+    if (slug !== canonicalSlug) {
+      return res.redirect(301, isWhatsAppShare ? jobUrl + '?preview=whatsapp' : jobUrl);
+    }
     const jobTitle = job.jobTitle || job.title || 'Job Opportunity';
     const company = job.company || 'ZyncJobs';
     const location = job.location || '';
     const jobType = Array.isArray(job.jobType) ? job.jobType.join(', ') : (job.jobType || '');
     const experience = job.experienceRange || job.experienceLevel || '';
-    const skills = Array.isArray(job.skills) && job.skills.length > 0 ? job.skills.slice(0, 4).join(', ') : '';
-
-    const descParts = [
-      location ? `📍 ${location}` : null,
-      jobType ? `⏰ ${jobType}` : null,
-      experience ? `🎯 ${experience}` : null,
-      skills ? `🔧 ${skills}` : null,
-    ].filter(Boolean);
-    const description = descParts.length
-      ? descParts.join(' • ')
-      : (job.description || `Job opportunity at ${company}`).replace(/<[^>]*>/g, '').substring(0, 160);
+    const jobSections = [job.description, job.responsibilities, job.requirements].map(jobText).filter(Boolean);
+    const jobDescription = jobSections.map(part => '<p>' + escapeHtml(part) + '</p>').join('');
+    const description = [company, location, jobSections[0] || jobType].filter(Boolean).join(' | ').slice(0, 160);
 
     const imageOrigin = process.env.BACKEND_URL || `http://localhost:${process.env.PORT || 5000}`;
     const ogImage = isWhatsAppShare
@@ -251,7 +252,7 @@ router.get('/jobs/:slug', async (req, res) => {
     const previewDescription = isWhatsAppShare ? '' : description;
     const previewUrl = isWhatsAppShare ? `${jobUrl}?preview=whatsapp` : jobUrl;
 
-    const jobPosting = isWhatsAppShare ? null : buildJobPosting(job, jobUrl);
+    const jobPosting = isWhatsAppShare ? null : buildJobPosting(job, jobUrl, jobDescription);
     const schema = jobPosting
       ? '<script type="application/ld+json">' + JSON.stringify(jobPosting).replace(/</g, '\\u003c') + '</script>'
       : '';
@@ -281,7 +282,7 @@ router.get('/jobs/:slug', async (req, res) => {
       '<main class="mx-auto max-w-4xl px-6 py-16">',
       '<h1 class="text-3xl font-bold">' + escapeHtml(jobTitle) + '</h1>',
       '<p class="mt-2 text-slate-700">' + escapeHtml([company, location, jobType].filter(Boolean).join(' | ')) + '</p>',
-      jobPosting ? '<section class="mt-4"><h2 class="font-semibold">Job description</h2>' + jobPosting.description + '</section>' : '',
+      jobDescription ? '<section class="mt-4"><h2 class="font-semibold">Job description</h2>' + jobDescription + '</section>' : '',
       '<a class="mt-6 inline-block text-blue-700 underline" href="/job-listings">Browse jobs</a></main>',
     ].join('');
     if (!isCrawler) return await serveJobApp(metadata, initialContent);
@@ -295,7 +296,7 @@ router.get('/jobs/:slug', async (req, res) => {
 <body>
   <h1>${escapeHtml(pageTitle)}</h1>
   <p>${escapeHtml(description)}</p>
-${jobPosting ? '<section><h2>Job description</h2>' + jobPosting.description + '</section>' : ''}
+${jobDescription ? '<section><h2>Job description</h2>' + jobDescription + '</section>' : ''}
   <a href="${escapeHtml(jobUrl)}">View Job on ZyncJobs</a>
 </body>
 </html>`;
@@ -304,7 +305,7 @@ ${jobPosting ? '<section><h2>Job description</h2>' + jobPosting.description + '<
     res.send(html);
   } catch (error) {
     console.error('OG /jobs/:slug error:', error);
-    res.redirect(`${getPrimaryFrontendUrl()}/job-listings`);
+    res.status(503).type('text').send('Job page temporarily unavailable.');
   }
 });
 
