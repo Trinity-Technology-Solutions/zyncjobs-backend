@@ -5,13 +5,33 @@ import Application from '../models/Application.js';
 import Job from '../models/Job.js';
 import Profile from '../models/Profile.js';
 import Resume from '../models/Resume.js';
-import aiClient from '../services/aiClient.js';
+import { normalizeSkillName } from '../services/skillNormalizer.js';
 import User from '../models/User.js';
 import TeamMember from '../models/TeamMember.js';
 import { authenticateToken, requireRole } from '../middleware/auth.js';
 
 const router = express.Router();
 router.use(authenticateToken, requireRole(['employer', 'recruiter', 'admin']));
+
+router.use(async (req, res, next) => {
+  try {
+    const email = String(req.user.email || '').trim().toLowerCase();
+    if (!email) return res.status(403).json({ error: 'Employer access is required.' });
+    const memberships = await TeamMember.findAll({ where: { memberEmail: email }, limit: 2 });
+    const [member] = memberships;
+    if (memberships.length > 1 || (member && (member.status !== 'active' ||
+        !['Owner', 'Recruiter', 'Team Lead', 'Hiring Manager'].includes(member.role)))) {
+      return res.status(403).json({ error: 'Recruiter access is required.' });
+    }
+    if (req.method === 'POST' && !req.path.startsWith('/preview/') && member && member.role !== 'Owner') {
+      return res.status(403).json({ error: 'Only the workspace owner can change screening rules.' });
+    }
+    res.set('Cache-Control', 'private, no-store');
+    next();
+  } catch (error) {
+    next(error);
+  }
+});
 
 async function resolveSettingsOwnerEmail(email) {
   const normalized = String(email || '').trim().toLowerCase();
@@ -33,7 +53,7 @@ async function findEmployerSettings(employerEmail, jobId, aliases = []) {
   return AiRejectionSetting.findOne({ where });
 }
 
-async function findEmployerJobs(employerEmail) {
+async function findEmployerJobs(employerEmail, id) {
   const ownerRecord = await TeamMember.findOne({
     where: { memberEmail: { [Op.iLike]: employerEmail }, role: 'Owner' },
     attributes: ['employerId']
@@ -50,7 +70,7 @@ async function findEmployerJobs(employerEmail) {
     { postedByEmail: { [Op.iLike]: email } }
   ]));
   return Job.findAll({
-    where: { [Op.or]: jobOwnerConditions }
+    where: { [Op.or]: jobOwnerConditions, ...(id ? { id } : {}) }
   });
 }
 
@@ -101,35 +121,11 @@ async function getCandidateData(application) {
     ...normalizeSkillList(resumeParsed?.skills),
   ]);
   const rawYearsExp = profile?.yearsExperience ?? application.yearsExperience ?? application.experience ?? resumeParsed?.yearsExperience;
-  const yearsExp = parseFloat(rawYearsExp) || 0;
-  const education = profile?.education || application.education || resumeParsed?.education || '';
+  const yearsExp = experienceYears(rawYearsExp);
+  const education = [profile?.education, profile?.educationCollege, application.education, resumeParsed?.education];
   const location = profile?.location || application.location || resumeParsed?.location || '';
 
-  const employment = [profile?.employment, resumeParsed?.employment, resumeParsed?.experience]
-    .filter(value => Array.isArray(value) || (value && typeof value === "object") || typeof value === "string")
-    .map(value => typeof value === "string" ? value : JSON.stringify(value))
-    .join('\n');
-
-  // Build a plain-text resume so the AI scorer always receives real candidate data
-  const resumeText = [
-    profile?.profileSummary ? `Summary: ${profile.profileSummary}` : '',
-    skills.length ? `Skills: ${skills.join(', ')}` : '',
-    yearsExp ? `Experience: ${yearsExp} years` : '',
-    employment ? `Employment history: ${employment}` : '',
-    education ? `Education: ${education}` : '',
-    location ? `Location: ${location}` : '',
-  ].filter(Boolean).join('\n');
-
-  return {
-    skills,
-    yearsExp,
-    hasExperienceData: rawYearsExp !== undefined && rawYearsExp !== null && String(rawYearsExp).trim() !== '',
-    education,
-    location,
-    profile,
-    resumeParsed,
-    resume: resumeText
-  };
+  return { skills, yearsExp, education, location };
 }
 
 // Normalize skills from array, comma-separated string, or object list into a clean deduped array
@@ -138,92 +134,112 @@ function normalizeSkillList(raw) {
   if (Array.isArray(raw)) list = raw;
   else if (typeof raw === 'string' && raw.trim()) list = raw.split(',').map(s => s.trim()).filter(Boolean);
   else if (raw && typeof raw === 'object') list = Object.values(raw);
-  return [...new Set(list.map(s => String(s).trim()).filter(Boolean))];
+  return [...new Set(list.map(item => typeof item === 'string' ? item.trim()
+    : String(item?.name || item?.skill || item?.label || '').trim()).filter(Boolean))];
 }
 
-// ── Rule-based scoring ───────────────────────────────────────────────────────
-const EXP_MAP = { Entry: 0, Mid: 2, Senior: 5, Lead: 8 };
+const defaults = {
+  autoReject: false, minSkillsMatch: 60, minExperienceMatch: 80, minOverallScore: 70,
+  rejectReasons: { skillsMismatch: true, insufficientExperience: true, educationGap: false, locationMismatch: false }
+};
 
-function scoreSkills(candidateSkills = [], jobSkills = []) {
-  const jobSkillsList = normalizeSkillList(jobSkills);
-  const candidateSkillsList = normalizeSkillList(candidateSkills);
-  if (!jobSkillsList.length) return 50; // No job skills specified
-  if (!candidateSkillsList.length) return 40; // Unknown (not 0) — never auto-reject on missing profile data
+const skillKeys = raw => new Set(normalizeSkillList(raw)
+  .flatMap(skill => /^html\s*(?:&|\/|and)\s*css$/i.test(skill) ? ['HTML', 'CSS'] : [skill])
+  .map(skill => (normalizeSkillName(skill) || skill).toLowerCase()));
 
-  const cLower = candidateSkillsList.map(s => s.toLowerCase());
-  const jLower = jobSkillsList.map(s => s.toLowerCase());
-
-  // Each job skill matched by at least one candidate skill — count job skills, not candidate skills
-  const matchedJobSkills = jLower.filter(jobSkill =>
-    cLower.some(candidateSkill =>
-      candidateSkill.includes(jobSkill) ||
-      jobSkill.includes(candidateSkill)
-    )
-  );
-
-  const matchPercentage = (matchedJobSkills.length / jLower.length) * 100;
-  return Math.max(0, Math.min(100, Math.round(matchPercentage)));
+function experienceYears(value) {
+  const text = String(value ?? '').trim();
+  if (/^(freshers?(?: welcome)?|entry.level)$/i.test(text)) return 0;
+  const match = text.match(/^(\d+(?:\.\d+)?)(?:\s*\+)?(?:\s*(?:years?|yrs?))?(?=\s*(?:$|[-–—]|to\b))/i);
+  return match ? Number(match[1]) : null;
 }
 
-function scoreExperience(candidateYearsExp = 0, jobExperienceLevel = 'Mid', jobExperienceRange = '') {
-  // Parse experience from job requirements
-  let requiredYears = EXP_MAP[jobExperienceLevel] ?? 2;
-  
-  // Try to extract years from experienceRange if available
-  if (jobExperienceRange) {
-    const rangeMatch = jobExperienceRange.match(/(\d+)[-+]?\s*(?:to\s*)?(\d+)?\s*years?/i);
-    if (rangeMatch) {
-      requiredYears = parseInt(rangeMatch[1]);
-    }
-  }
-  
-  const candidateYears = parseFloat(candidateYearsExp) || 0;
-  
-  if (requiredYears === 0) return candidateYears >= 0 ? 100 : 50;
-  if (candidateYears >= requiredYears) {
-    // Bonus for exceeding requirements, but cap at 100
-    return Math.min(100, 85 + Math.min(15, (candidateYears - requiredYears) * 3));
-  }
-  
-  // Penalty for not meeting requirements
-  const ratio = candidateYears / requiredYears;
-  if (ratio >= 0.8) return Math.round(ratio * 80); // 80% if close
-  if (ratio >= 0.5) return Math.round(ratio * 60); // 60% if halfway
-  return Math.round(ratio * 40); // Lower score for significant gaps
+function educationLevels(value) {
+  const text = JSON.stringify(value ?? '').toLowerCase();
+  return [
+    /high school|secondary|class 12/,
+    /diploma|associate.?s/,
+    /bachelor|b\.?tech\b|b\.?sc\b|undergraduate/,
+    /master|mba|m\.?tech\b|m\.?sc\b|postgraduate/,
+    /doctorate|ph\.?d\b/,
+  ].flatMap((pattern, index) => pattern.test(text) ? [index] : []);
 }
 
-// ── AI scoring via Groq ─────────────────────────────────────────────────────
-const clampScore = (value) =>
-  typeof value === 'number' && Number.isFinite(value)
-    ? Math.max(0, Math.min(100, Math.round(value)))
+function evaluate(candidate, job, settings = defaults) {
+  const required = skillKeys(job.skills?.length ? job.skills : job.postingDetails?.requiredSkills || job.postingDetails?.skills);
+  const observed = skillKeys(candidate.skills);
+  const skillsScore = required.size && observed.size
+    ? Math.round(100 * [...required].filter(skill => observed.has(skill)).length / required.size)
     : null;
-
-async function getAiScore(candidate, job) {
-  try {
-    const result = await aiClient.rankingAIScore(candidate, job);
-    if (!result || typeof result !== 'object') return null;
-    // The AI service's recruiter brain returns rankings as { ranked: [...] }.
-    // Accept that contract as well as direct score objects from older providers.
-    const score = (Array.isArray(result.ranked) && result.ranked[0]) ||
-      (Array.isArray(result.candidates) && result.candidates[0]) ||
-      result;
-    return {
-      skillsScore: clampScore(score.skill_score ?? score.skillsScore),
-      experienceScore: clampScore(score.experience_score ?? score.experienceScore),
-      overallScore: clampScore(score.overall ?? score.overallScore),
-      shouldReject: Boolean(score.should_reject ?? score.shouldReject ?? false),
-      reasons: score.reasons || [],
-      feedback: score.feedback || '',
-      matchingSkills: score.matching_skills || score.matchingSkills || [],
-      missingSkills: score.missing_skills || score.missingSkills || [],
-    };
-  } catch (e) {
-    console.error('AI scoring error:', e.message);
-    return null;
+  const requiredYears = experienceYears(job.experienceRange || job.postingDetails?.experienceRange) ??
+    ({ entry: 0, mid: 2, senior: 5, lead: 8 }[String(job.experienceLevel || '').toLowerCase()] ?? null);
+  const experienceScore = requiredYears == null || candidate.yearsExp == null ? null
+    : requiredYears === 0 ? 100 : Math.min(100, Math.round(100 * candidate.yearsExp / requiredYears));
+  const education = job.postingDetails?.educationLevel || job.postingDetails?.education;
+  const requiredLevels = /no formal education/i.test(JSON.stringify(education ?? '')) ? [] : educationLevels(education);
+  const observedLevels = educationLevels(candidate.education);
+  const educationScore = !requiredLevels.length || !observedLevels.length ? null
+    : Math.max(...observedLevels) >= Math.min(...requiredLevels) ? 100 : 0;
+  const overallScore = skillsScore != null && experienceScore != null
+    ? Math.round(skillsScore * 0.6 + experienceScore * 0.4) : skillsScore ?? experienceScore;
+  const location = String(job.location || '').trim().toLowerCase();
+  const candidateLocation = String(candidate.location || '').trim().toLowerCase();
+  const reasons = settings.rejectReasons || defaults.rejectReasons;
+  const reviewReasons = [];
+  const check = (label, score, threshold) => {
+    if (score == null) reviewReasons.push(`${label} could not be verified.`);
+    else if (score < threshold) reviewReasons.push(`${label} match ${score}% is below the ${threshold}% threshold.`);
+  };
+  if (reasons.skillsMismatch && required.size) check('Required skills', skillsScore, settings.minSkillsMatch);
+  if (reasons.insufficientExperience && requiredYears != null) check('Experience', experienceScore, settings.minExperienceMatch);
+  if (overallScore != null) check('Overall', overallScore, settings.minOverallScore);
+  if (reasons.educationGap && requiredLevels.length) check('Education', educationScore, 100);
+  if (reasons.locationMismatch && location && !/remote|anywhere/i.test(`${job.workSetting || ''} ${location}`) &&
+    (!candidateLocation || (!candidateLocation.includes(location) && !location.includes(candidateLocation)))) {
+    reviewReasons.push('The location requirement needs recruiter review.');
   }
+  return { skillsScore, experienceScore, educationScore, overallScore, reviewReasons };
 }
 
-// ── Core rejection logic ─────────────────────────────────────────────────────
+async function workspaceJob(req, id) {
+  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id || '')) return null;
+  const owner = await resolveSettingsOwnerEmail(req.user.email);
+  return (await findEmployerJobs(owner, id))[0] || null;
+}
+
+router.get('/jobs', async (req, res) => {
+  try {
+    const owner = await resolveSettingsOwnerEmail(req.user.email);
+    const jobs = await findEmployerJobs(owner);
+    res.set('Cache-Control', 'private, no-store').json(jobs.map(job => ({
+      id: job.id, title: job.jobTitle || job.title, location: job.location, code: job.positionId
+    })));
+  } catch {
+    res.status(500).json({ error: 'Could not load screening jobs.' });
+  }
+});
+
+router.get('/:jobId/results', async (req, res) => {
+  try {
+    const job = await workspaceJob(req, req.params.jobId);
+    if (!job) return res.status(404).json({ error: 'Job not found.' });
+    const owner = await resolveSettingsOwnerEmail(req.user.email);
+    const saved = await findEmployerSettings(owner, job.id, [req.user.email]);
+    const applications = await Application.findAll({ where: { jobId: job.id }, order: [['createdAt', 'DESC']] });
+    const candidates = [];
+    for (let offset = 0; offset < applications.length; offset += 10) {
+      candidates.push(...await Promise.all(applications.slice(offset, offset + 10).map(async app => ({
+        id: app.id, name: app.candidateName, status: app.status,
+        ...evaluate(await getCandidateData(app), job, saved || defaults)
+      }))));
+    }
+    res.set('Cache-Control', 'private, no-store').json({ settings: saved || defaults, candidates });
+  } catch (error) {
+    console.error('Screening results error:', error.name);
+    res.status(500).json({ error: 'Could not load screening results.' });
+  }
+});
+
 export const runAutoRejection = async (application, job, dryRun = false) => {
   try {
     let jobOwnerEmail = job.employerEmail || job.postedBy || job.postedByEmail || '';
@@ -234,80 +250,15 @@ export const runAutoRejection = async (application, job, dryRun = false) => {
     const employerEmail = await resolveSettingsOwnerEmail(jobOwnerEmail);
     if (!employerEmail) return { rejected: false, reason: 'employer_not_found' };
     const settingsEmails = [employerEmail, String(jobOwnerEmail).includes('@') ? jobOwnerEmail.toLowerCase() : null];
-    let settings = await findEmployerSettings(employerEmail, job.id, settingsEmails);
-    if (!settings) settings = await findEmployerSettings(employerEmail, null, settingsEmails);
-    if (!settings || !settings.autoReject) return { rejected: false, reason: 'no_settings' };
-    console.log(`🤖 runAutoRejection triggered | appId=${application.id} | jobId=${job.id} | employer=${employerEmail} | dryRun=${dryRun}`);
-
-    const candidate = await getCandidateData(application);
-
-    let skillsScore, experienceScore, overallScore, aiReasons = [], aiFeedback = '';
-
-    // Try AI scoring if enabled
-    if (settings.useAiAnalysis) {
-      const aiResult = await getAiScore(candidate, job);
-      if (aiResult) {
-        skillsScore = aiResult.skillsScore;
-        experienceScore = aiResult.experienceScore;
-        overallScore = aiResult.overallScore;
-        aiReasons = aiResult.reasons || [];
-        aiFeedback = aiResult.feedback || '';
-      }
-    }
-
-    // Fallback to rule-based whenever AI returns no valid score (null/undefined)
-    if (skillsScore == null || experienceScore == null || overallScore == null) {
-      skillsScore = scoreSkills(candidate.skills, job.skills || []);
-      experienceScore = scoreExperience(candidate.yearsExp, job.experienceLevel, job.experienceRange);
-      overallScore = Math.round((skillsScore * 0.6) + (experienceScore * 0.4)); // Weight skills more heavily
-    }
-
-    const rejectReasons = settings.rejectReasons || {};
-    const hasSkillData = candidate.skills.length > 0 && normalizeSkillList(job.skills).length > 0;
-    const requiredEducation = job.education || job.educationLevel || job.minimumEducation ||
-      job.postingDetails?.education || job.postingDetails?.educationLevel || '';
-    const hasEducationData = Boolean(String(candidate.education || '').trim() && String(requiredEducation).trim());
-    const educationMatches = hasEducationData && (
-      String(candidate.education).toLowerCase().includes(String(requiredEducation).toLowerCase()) ||
-      String(requiredEducation).toLowerCase().includes(String(candidate.education).toLowerCase())
-    );
-    const requiredLocation = job.location || job.jobLocation || '';
-    const remoteJob = /remote|anywhere/i.test(`${job.locationType || ''} ${job.workSetting || ''} ${requiredLocation}`);
-    const hasLocationData = Boolean(String(candidate.location || '').trim() && String(requiredLocation).trim()) && !remoteJob;
-    const locationMatches = hasLocationData && (
-      String(candidate.location).toLowerCase().includes(String(requiredLocation).toLowerCase()) ||
-      String(requiredLocation).toLowerCase().includes(String(candidate.location).toLowerCase())
-    );
-    const reviewReasons = [];
-    if (rejectReasons.skillsMismatch) {
-      if (!hasSkillData) reviewReasons.push('Required skills could not be verified.');
-      else if (skillsScore < settings.minSkillsMatch) {
-        reviewReasons.push(`Skills score ${skillsScore}% is below the ${settings.minSkillsMatch}% threshold.`);
-      }
-    }
-    if (rejectReasons.insufficientExperience) {
-      if (!candidate.hasExperienceData) reviewReasons.push('Years of experience could not be verified.');
-      else if (experienceScore < settings.minExperienceMatch) {
-        reviewReasons.push(`Experience score ${experienceScore}% is below the ${settings.minExperienceMatch}% threshold.`);
-      }
-    }
-    if (hasSkillData && candidate.hasExperienceData && overallScore < settings.minOverallScore) {
-      reviewReasons.push(`Overall score ${overallScore}% is below the ${settings.minOverallScore}% threshold.`);
-    }
-    if (rejectReasons.educationGap && requiredEducation && !educationMatches) {
-      reviewReasons.push('The listed education requirement could not be verified.');
-    }
-    if (rejectReasons.locationMismatch && requiredLocation && !remoteJob && !locationMatches) {
-      reviewReasons.push('The listed location requirement could not be verified.');
-    }
-
-    const needsReview = reviewReasons.length > 0;
-    const scoreBreakdown = { skillsScore, experienceScore, overallScore, reasons: aiReasons, feedback: aiFeedback, reviewReasons };
+    const settings = await findEmployerSettings(employerEmail, job.id, settingsEmails);
+    if (!settings?.autoReject) return { rejected: false, reason: 'no_settings' };
+    const scoreBreakdown = evaluate(await getCandidateData(application), job, settings);
+    const needsReview = scoreBreakdown.reviewReasons.length > 0;
 
     if (!dryRun) {
       await application.update({
         aiSuggestion: needsReview ? 'review' : null,
-        aiScore: overallScore,
+        aiScore: scoreBreakdown.overallScore,
         aiAnalysis: scoreBreakdown,
       });
     }
@@ -323,6 +274,7 @@ export const runAutoRejection = async (application, job, dryRun = false) => {
 router.get('/:jobId?', async (req, res) => {
   try {
     const { jobId } = req.params;
+    if (jobId && !await workspaceJob(req, jobId)) return res.status(404).json({ error: 'Job not found.' });
     const employerEmail = await resolveSettingsOwnerEmail(req.user.email);
     const settings = await findEmployerSettings(employerEmail, jobId, [req.user.email]);
     if (!settings) return res.status(404).json({ error: 'No settings found' });
@@ -336,6 +288,7 @@ router.get('/:jobId?', async (req, res) => {
 router.post('/:jobId?', async (req, res) => {
   try {
     const { jobId } = req.params;
+    if (jobId && !await workspaceJob(req, jobId)) return res.status(404).json({ error: 'Job not found.' });
     const { autoReject, minSkillsMatch, minExperienceMatch,
             minOverallScore, sendFeedback, useAiAnalysis, rejectReasons } = req.body;
     for (const [field, value] of Object.entries({ minSkillsMatch, minExperienceMatch, minOverallScore })) {
@@ -365,8 +318,8 @@ router.post('/:jobId?', async (req, res) => {
     else settings = await AiRejectionSetting.create(values);
 
     let flaggedForReviewCount = 0;
-    if (autoReject) {
-      const jobs = jobId ? await Job.findAll({ where: { id: jobId } }) : await findEmployerJobs(employerEmail);
+    if (autoReject && jobId) {
+      const jobs = await findEmployerJobs(employerEmail, jobId);
       for (const j of jobs) {
         const pending = await Application.findAll({ where: { jobId: j.id, status: 'pending' } });
         for (const app of pending) {
@@ -388,25 +341,14 @@ router.post('/preview/:applicationId', async (req, res) => {
     const application = await Application.findByPk(req.params.applicationId);
     if (!application) return res.status(404).json({ error: 'Application not found' });
 
-    const job = await Job.findByPk(application.jobId);
+    const job = await workspaceJob(req, application.jobId);
     if (!job) return res.status(404).json({ error: 'Job not found' });
-
-    const candidate = await getCandidateData(application);
-    const aiResult = await getAiScore(candidate, job);
-
-    const skillsScore = aiResult?.skillsScore ?? scoreSkills(candidate.skills, job.skills || []);
-    const experienceScore = aiResult?.experienceScore ?? scoreExperience(candidate.yearsExp, job.experienceLevel, job.experienceRange);
-    const overallScore = aiResult?.overallScore ?? Math.round((skillsScore * 0.6) + (experienceScore * 0.4));
-
+    const owner = await resolveSettingsOwnerEmail(req.user.email);
+    const settings = await findEmployerSettings(owner, job.id, [req.user.email]);
+    const scores = evaluate(await getCandidateData(application), job, settings || defaults);
     res.json({
-      applicationId: application.id,
-      candidateEmail: application.candidateEmail,
-      candidateData: { skills: candidate.skills, yearsExp: candidate.yearsExp, education: candidate.education },
-      scores: { skillsScore, experienceScore, overallScore },
-      aiReasons: aiResult?.reasons || [],
-      aiFeedback: aiResult?.feedback || '',
-      needsReview: aiResult?.shouldReject ?? (overallScore < 70),
-      wouldReject: false
+      applicationId: application.id, candidateEmail: application.candidateEmail,
+      scores, needsReview: scores.reviewReasons.length > 0, wouldReject: false
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -419,7 +361,7 @@ router.post('/bulk-reject/:jobId', async (req, res) => {
     const { jobId } = req.params;
     const { dryRun = false } = req.body;
 
-    const job = await Job.findByPk(jobId);
+    const job = await workspaceJob(req, jobId);
     if (!job) return res.status(404).json({ error: 'Job not found' });
 
     const pending = await Application.findAll({ where: { jobId, status: 'pending' } });

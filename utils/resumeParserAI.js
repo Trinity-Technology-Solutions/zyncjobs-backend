@@ -1,6 +1,6 @@
 import aiClient from '../services/aiClient.js';
 import crypto from 'crypto';
-import { validateResumeFields } from '../services/resumeFieldValidation.js';
+import { isProjectHeading, isResumeSectionBoundary, validateResumeFields } from '../services/resumeFieldValidation.js';
 
 // In-memory cache: hash → { result, expires }
 const parseCache = new Map();
@@ -15,13 +15,13 @@ const SECTION_HEADINGS = [
   { re: /^(internships?|internship training|industrial training|training|teaching experience)$/i, name: 'INTERNSHIPS' },
   { re: /^(education|academic qualifications?|academic background|academic details|qualifications?|educational qualification)$/i, name: 'EDUCATION' },
   { re: /^(technical skills|skills|skills summary|core skills|key skills|technologies|tech stack|skills[\s&/]+technologies)$/i, name: 'SKILLS' },
-  { re: /^(projects?|academic projects?|personal projects?|major projects?|project work)$/i, name: 'PROJECTS' },
+  { re: /^(key projects?|selected projects?|technical projects?|projects?|academic projects?|personal projects?|major projects?|project work)$/i, name: 'PROJECTS' },
   { re: /^(certifications?|licenses?|licences?|certificates|courses?|professional development)$/i, name: 'CERTIFICATIONS' },
   { re: /^(languages|language proficiency|language skills)$/i, name: 'LANGUAGES' },
   { re: /^(awards?|honors?|honours?|achievements?|accomplishments?|recognitions?)$/i, name: 'AWARDS' },
   { re: /^(contact|contact information|personal details|personal information)$/i, name: 'CONTACT' },
   { re: /^(extra.?curricular|co.?curricular|volunteer(ing)?|interests|hobbies|activities)$/i, name: 'EXTRACURRICULAR' },
-  { re: /^(publications?|research( work)?|papers?|patents?)$/i, name: 'PUBLICATIONS' },
+  { re: /^(publications? (?:&|and) conferences?|publications?|research( work)?|papers?|patents?)$/i, name: 'PUBLICATIONS' },
   { re: /^(declaration|references|additional information)$/i, name: 'OTHER' },
 ];
 
@@ -75,13 +75,16 @@ export class ResumeParserAI {
   // ── Section detection ─────────────────────────────────────────
   isHeading(line) {
     const t = line.trim().replace(/[:•\-–*#]+$/, '').trim();
-    if (!t || t.length > 45) return null;
+    if (!t) return null;
+    if (isProjectHeading(t)) return 'PROJECTS';
+    if (/^(?:competitions?|hackathons?|workshops?|certifications?|awards?)(?:\s*(?:,|&|and|\/)\s*(?:competitions?|hackathons?|workshops?|certifications?|awards?))+$/i.test(t)) return 'ACCOMPLISHMENTS';
+    if (t.length > 45) return null;
     if (/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/.test(t)) return null;
     if (/\d{3,}/.test(t)) return null; // dates / years / phone → not a heading
     const allCaps = t === t.toUpperCase() && t.length > 2;
     // Fix: {0,5} instead of {1,5} so single-word headings like "Skills", "Education" match
     const titleCase = /^[A-Z][a-z]+(\s[A-Z][a-z]+){0,5}$/.test(t) || /^[A-Z][a-z]+(\s(and|&)\s[A-Z][a-z]+)+$/.test(t);
-    if (!allCaps && !titleCase) return null;
+    if (!allCaps && !titleCase && !isResumeSectionBoundary(t)) return null;
     for (const h of SECTION_HEADINGS) {
       if (h.re.test(t)) return h.name;
     }
@@ -432,7 +435,7 @@ export class ResumeParserAI {
       if (idx < 0) return [];
       const result = [];
       for (let i = idx + 1; i < lines.length; i++) {
-        if (lines[i].trim() && NEXT_SECTION.test(lines[i].trim())) break;
+        if (lines[i].trim() && (NEXT_SECTION.test(lines[i].trim()) || isResumeSectionBoundary(lines[i]))) break;
         if (lines[i].trim()) result.push(lines[i].trim());
       }
       return result;
@@ -536,7 +539,7 @@ export class ResumeParserAI {
     }
 
     // Projects
-    const projLines = extractSection(/^(personal\s+|academic\s+)?projects?$/i);
+    const projLines = extractSection({ test: isProjectHeading });
     const projects = [];
     if (projLines.length > 0) {
       let cur = null;

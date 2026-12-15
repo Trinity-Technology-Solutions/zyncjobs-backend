@@ -209,14 +209,34 @@ Rules:
 };
 
 const assessmentQuestionText = q => q.question || q.description || q.title || q.scenario || 'Assessment question';
+function assessmentOptionIndex(value, options) {
+  if (!Array.isArray(options) || value == null) return undefined;
+  const normalize = (text) => text.trim().replace(/^[A-Z][.)]\s+/i, '').trim();
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (!text) return undefined;
+    if (!/^\d+$/.test(text)) {
+      const exact = options.indexOf(text);
+      if (exact >= 0) return exact;
+      const normalized = normalize(text);
+      const index = options.findIndex(option => typeof option === 'string' && normalize(option) === normalized);
+      if (index >= 0 && !options.some((option, i) => i > index && typeof option === 'string' && normalize(option) === normalized)) return index;
+      const letter = text.match(/^([A-Z])[.)]?$/i);
+      if (!letter) return undefined;
+      value = letter[1].toUpperCase().charCodeAt(0) - 65;
+    } else value = Number(text);
+  }
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < options.length ? value : undefined;
+}
+
 const assessmentVerdict = (q, answer) => {
-  if (q.gradingStatus === 'pending') return undefined;
   if (q.gradingStatus === 'unanswered') return false;
-  if (q.gradingStatus === 'graded' && typeof q.isCorrect === 'boolean') return q.isCorrect;
-  const key = q.correctAnswer ?? q.correct;
-  const submitted = q.userAnswer ?? answer;
-  if (key == null) return undefined;
-  return submitted != null && String(submitted) === String(key);
+  if (Array.isArray(q.options)) {
+    const key = assessmentOptionIndex(q.correct, q.options) ?? assessmentOptionIndex(q.correctAnswer, q.options);
+    if (key === undefined) return undefined;
+    return assessmentOptionIndex(q.userAnswer ?? answer, q.options) === key;
+  }
+  return q.gradingStatus === 'graded' && typeof q.isCorrect === 'boolean' ? q.isCorrect : undefined;
 };
 
 const generateAssessmentReview = async (skill, score, correctAnswers, totalQuestions, questions = [], answers = []) => {
@@ -224,7 +244,7 @@ const generateAssessmentReview = async (skill, score, correctAnswers, totalQuest
     const evidence = questions.map((q, i) => {
       const verdict = assessmentVerdict(q, answers[i]);
       const answer = q.userAnswer ?? answers[i];
-      const key = q.correctAnswer ?? q.correct;
+      const key = assessmentOptionIndex(q.correct, q.options) ?? assessmentOptionIndex(q.correctAnswer, q.options);
       return {
         question: assessmentQuestionText(q),
         submitted: q.options?.[answer] ?? answer ?? null,
@@ -469,16 +489,16 @@ router.post('/submit/:id', optionalAuth, async (req, res) => {
       ? JSON.parse(assessment.questions)
       : (Array.isArray(assessment.questions) ? assessment.questions : []);
 
-    let correctAnswers = 0;
     const updatedQuestions = questions.map((q, i) => {
-      const userAnswer = Array.isArray(answers) ? answers[i] : -1;
-      const correctVal = q.correctAnswer !== undefined ? q.correctAnswer : q.correct;
-      if (userAnswer === correctVal) correctAnswers++;
-      return { ...q, userAnswer };
+      const userAnswer = answers?.[i] ?? null;
+      const isCorrect = assessmentVerdict({ ...q, userAnswer }, userAnswer);
+      const gradingStatus = userAnswer == null ? 'unanswered' : isCorrect === undefined ? 'pending' : 'graded';
+      return { ...q, userAnswer, isCorrect, gradingStatus };
     });
-
-    const score = questions.length > 0 ? Math.round((correctAnswers / questions.length) * 100) : 0;
-    const review = await generateAssessmentReview(assessment.skill, score, correctAnswers, questions.length, questions, answers);
+    const scored = updatedQuestions.filter(q => q.gradingStatus !== 'pending');
+    const correctAnswers = scored.filter(q => q.isCorrect === true).length;
+    const score = scored.length ? Math.round(correctAnswers / scored.length * 100) : 0;
+    const review = await generateAssessmentReview(assessment.skill, score, correctAnswers, scored.length, updatedQuestions, answers);
 
     // Step 3: build UPDATE only with columns that exist
     // Auto-add missing columns on QA/prod if they don't exist

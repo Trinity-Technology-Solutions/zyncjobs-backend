@@ -84,7 +84,88 @@ export function resumeEvidence(value, source, kind) {
 
 const employmentHeading = /^(?:work experience|professional experience|experience|employment(?: history)?|work history|career history)$/i;
 const projectsHeading = /^(?:(?:(?:key|selected|personal|academic|technical|professional) )?projects?|project experience|project work)$/i;
-const otherHeading = /^(?:(?:technical |core |soft )?skills|education(?: details)?|certifications?|languages|internships?|achievements|awards|publications|summary|professional summary|contact information|references)$/i;
+const otherHeading = /^(?:(?:technical |core |soft )?skills|education(?: details)?|languages|internships?|summary|professional summary|career objective|contact(?: information| details)?|references|interests|declaration|additional information)$/i;
+const accomplishmentHeading = /^(certifications?|certificates?|licenses?|awards?|honou?rs?|recognitions?|(?:academic )?achievements?|accomplishments?|competitions?|hackathons?|workshops?|publications?|conferences?|research papers?)(?:\s*(?:,|\/|&|\band\b)\s*(?:certifications?|certificates?|licenses?|awards?|honou?rs?|recognitions?|(?:academic )?achievements?|accomplishments?|competitions?|hackathons?|workshops?|publications?|conferences?|research papers?))*$/i;
+const headingText = line => line.trim().replace(/^[#*\s]+|[:*\s]+$/g, '');
+export const isProjectHeading = line => projectsHeading.test(headingText(line));
+export const isResumeSectionBoundary = line => {
+  const text = headingText(line);
+  return employmentHeading.test(text) || projectsHeading.test(text) || otherHeading.test(text) || accomplishmentHeading.test(text);
+};
+
+function accomplishmentType(text) {
+  if (/^(?:certificat|license)/i.test(text)) return 'certifications';
+  if (/^(?:award|honou?r|recognition)/i.test(text)) return 'awards';
+  if (/^(?:competition|hackathon)/i.test(text)) return 'competitions';
+  if (/^workshop/i.test(text)) return 'workshops';
+  if (/^(?:publication|conference|research paper)/i.test(text)) return 'publications';
+  return 'academicAchievements';
+}
+
+function verifyProjectSections(data, lines) {
+  const sources = new Map();
+  const sections = new Map();
+  let section = '';
+  for (const line of lines) {
+    const heading = headingText(line);
+    if (isProjectHeading(line)) section = 'projects';
+    else if (accomplishmentHeading.test(heading)) {
+      const kinds = new Set(heading.split(/,|\/|&|\band\b/i).map(part => accomplishmentType(part.trim())));
+      section = kinds.size === 1 ? accomplishmentType(heading) : 'mixed';
+    } else if (isResumeSectionBoundary(line)) section = '';
+    else {
+      const labelled = heading.match(/^(certifications?|certificates?|awards?|competitions?|hackathons?|workshops?|publications?)\s*:\s*(.+)$/i);
+      const kind = labelled ? accomplishmentType(labelled[1]) : section;
+      const value = (labelled?.[2] || heading).replace(/^[\u2022??-]\s*/, '').trim();
+      if (!value) continue;
+      const rows = sources.get(kind) || [];
+      rows.push(value);
+      sources.set(kind, rows);
+      if (labelled || (kind && kind !== 'projects' && kind !== 'mixed')) {
+        const entries = sections.get(kind) || [];
+        entries.push(...(labelled ? value.split(/;\s*/) : [value]));
+        sections.set(kind, entries);
+      } else if (kind === 'mixed' && /\b(?:finalist|hackathon|competition|makeathon)\b/i.test(value)) {
+        const entries = sections.get('competitions') || [];
+        entries.push(value);
+        sections.set('competitions', entries);
+      }
+    }
+  }
+
+  for (const [kind, entries] of sections) {
+    const list = data[kind];
+    for (const entry of entries) {
+      if (entry.length > 250 || /^(?:publication link|https?:\/\/)/i.test(entry)) continue;
+      let name = entry;
+      let provider = '';
+      if (kind === 'certifications') [name, provider = ''] = entry.split(/\s+[-\u2013\u2014|]\s+/, 2);
+      const identity = normalizeSectionText(name);
+      if (identity && !list.some(item => normalizeSectionText(item.name || '') === identity)) {
+        list.push({ name, ...(provider && { provider }), description: '', descriptions: [] });
+      }
+    }
+  }
+
+  const projectSource = normalizeSectionText((sources.get('projects') || []).join(' '));
+  const otherSources = [...sources.entries()].filter(([kind]) => kind && kind !== 'projects')
+    .map(([, rows]) => normalizeSectionText(rows.join(' ')));
+  const identity = item => normalizeSectionText(item.name || '');
+  const contactNames = [data.name, data.title, ...data.workExperiences.map(item => item.jobTitle || item.title)]
+    .filter(Boolean).map(normalizeSectionText);
+  const seen = new Set();
+  data.projects = data.projects.filter(item => {
+    const name = item.name || '';
+    const key = identity(item);
+    if (!key || seen.has(key) || isResumeSectionBoundary(name) || contactNames.includes(key) ||
+        /^(?:publication\s*link\s*:|https?:\/\/|(?:www\.)?linkedin\.com\/)/i.test(name) ||
+        /\|.*\|/.test(name)) return false;
+    if (!containsSectionIdentity(projectSource, key) && otherSources.some(source => containsSectionIdentity(source, key))) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 const bullet = /^\s*[•*–—-]\s/;
 const normalizeSectionText = value => value.normalize('NFKC').toLowerCase()
   .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
@@ -102,7 +183,7 @@ function verifyEmploymentSections(data, lines) {
       section = 'employment';
     } else if (projectsHeading.test(heading)) {
       section = 'projects';
-    } else if (otherHeading.test(heading)) {
+    } else if (isResumeSectionBoundary(heading)) {
       section = null;
     } else if (section === 'employment') {
       work.push(line);
@@ -176,11 +257,11 @@ export function validateResumeFields(input, source) {
   data.email = pick('email', [...sourceEmails(sourceText), data.email, data.emailAddress, contact.email]);
   data.phone = pick('phone', [...sourcePhones(sourceText), data.phone, data.phoneNumber, data.mobile, contact.phone]);
   for (const kind of ['location', 'country', 'dob', 'gender', 'currentCompany']) data[kind] = pick(kind === 'currentCompany' ? 'company' : kind, [data[kind]]);
-  const collections = ['workExperiences', 'internships', 'educations', 'projects', 'certifications', 'awards', 'competitions'];
+  const collections = ['workExperiences', 'internships', 'educations', 'projects', 'certifications', 'awards', 'competitions', 'workshops', 'publications', 'academicAchievements'];
   const kinds = { jobTitle: 'jobTitle', title: 'jobTitle', role: 'jobTitle', company: 'company', school: 'company', institution: 'company', provider: 'company', degree: 'degree', name: 'label', location: 'location', startDate: 'date', endDate: 'date', date: 'date', issuedDate: 'date', expiryDate: 'date', gpa: 'label', score: 'label', credentialId: 'label', url: 'url', projectUrl: 'url', certificationUrl: 'url' };
   for (const collection of collections) data[collection] = Array.isArray(data[collection]) ? data[collection].map(raw => {
     const item = typeof raw === 'string' ? { name: raw } : raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...raw } : {};
-    item.name ||= item.projectName || item.certificationName || item.certificateName || (['projects', 'certifications', 'awards', 'competitions'].includes(collection) ? item.title : '');
+    item.name ||= item.projectName || item.certificationName || item.certificateName || (['projects', 'certifications', 'awards', 'competitions', 'workshops', 'publications', 'academicAchievements'].includes(collection) ? item.title : '');
     item.company ||= item.companyName || item.organization || item.employer;
     item.jobTitle ||= item.designation || item.role;
     item.provider ||= item.issuer || item.issuingOrganization;
@@ -201,6 +282,7 @@ export function validateResumeFields(input, source) {
   verifyEmploymentSections(data, sourceText.split(/\r?\n|\f/));
   data.title = pick('jobTitle', [data.title, data.jobTitle, data.currentRole, data.current_role, data.profession, ...data.workExperiences.map(item => item.jobTitle || item.title || item.role), ...data.internships.map(item => item.jobTitle || item.title || item.role)]);
   data.jobTitle = data.title;
+  verifyProjectSections(data, sourceText.split(/\r?\n|\f/));
   for (const key of ['skills', 'tools', 'softSkills', 'languages']) data[key] = Array.isArray(data[key]) ? [...new Set(data[key].map(value => pick(key === 'skills' ? 'skill' : 'label', [value])).filter(Boolean))] : [];
   for (const key of ['location', 'country', 'currentCompany']) if (data[key] && [data.name, data.title].some(value => value && normalized(value) === normalized(data[key]))) data[key] = '';
   data.summary = cleanResumeField(data.summary, 'summary');
