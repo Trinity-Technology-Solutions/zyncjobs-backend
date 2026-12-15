@@ -309,8 +309,40 @@ ${jobDescription ? '<section><h2>Job description</h2>' + jobDescription + '</sec
   }
 });
 
-// GET /job-detail?id=xxx - Dynamic OG tags for job details
-router.get(['/job-detail', '/api/job-share', '/api/linkedin-job-share', '/api/whatsapp-job-share'], async (req, res) => {
+router.get('/job-detail', async (req, res) => {
+  const { id } = req.query;
+  if (typeof id !== 'string' || !id.trim()) {
+    return res.redirect(302, new URL('/job-listings', getPublicSiteOrigin()).href);
+  }
+
+  try {
+    const filters = [{ positionId: id }];
+    if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) filters.unshift({ id });
+    const job = await Job.findOne({
+      attributes: ['id', 'slug'],
+      where: {
+        isActive: true,
+        status: 'approved',
+        [Op.and]: [
+          { [Op.or]: filters },
+          { [Op.or]: [{ applicationDeadline: null }, { applicationDeadline: { [Op.gte]: new Date() } }] },
+        ],
+      },
+    });
+    if (!job) return res.status(404).set('X-Robots-Tag', 'noindex').type('text').send('Job not found.');
+
+    const url = new URL('/jobs/' + encodeURIComponent(job.slug || job.id), getPublicSiteOrigin());
+    for (const [key, value] of new URL(req.originalUrl, url.origin).searchParams) {
+      if (key !== 'id') url.searchParams.append(key, value);
+    }
+    return res.redirect(301, url.href);
+  } catch (error) {
+    console.error('Legacy job redirect failed:', error.message);
+    return res.status(503).type('text').send('Job page temporarily unavailable.');
+  }
+});
+
+router.get(['/api/job-share', '/api/linkedin-job-share', '/api/whatsapp-job-share'], async (req, res) => {
   try {
     const { id } = req.query;
     
