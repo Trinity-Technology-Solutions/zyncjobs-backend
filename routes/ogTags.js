@@ -278,12 +278,32 @@ router.get('/jobs/:slug', async (req, res) => {
   ${schema}
 `;
 
+    const relatedJobs = await Job.findAll({
+      attributes: ['slug', 'jobTitle', 'title'],
+      where: {
+        company: job.company, isActive: true, status: 'approved',
+        slug: { [Op.ne]: null },
+        id: { [Op.ne]: job.id },
+        [Op.or]: [{ applicationDeadline: null }, { applicationDeadline: { [Op.gte]: new Date() } }],
+      },
+      order: [['updatedAt', 'DESC']],
+      limit: 4,
+    }).catch(() => []);
+    const companyLink = job.company ? '<a href="/company-details?company=' +
+      encodeURIComponent(job.company) + '">' + escapeHtml(job.company) + '</a>' : '';
+    const relatedLinks = relatedJobs.filter(related => related.slug && (related.jobTitle || related.title))
+      .map(related => '<li><a href="/jobs/' + encodeURIComponent(related.slug) + '">' +
+        escapeHtml(related.jobTitle || related.title) + '</a></li>').join('');
+    const relatedSection = relatedLinks ? '<section class="mt-4"><h2>More jobs at ' +
+      escapeHtml(company) + '</h2><ul>' + relatedLinks + '</ul></section>' : '';
+    const browseLink = '<a class="mt-6 inline-block text-blue-700 underline" href="/job-listings">Browse jobs</a>';
+
     const initialContent = [
       '<main class="mx-auto max-w-4xl px-6 py-16">',
       '<h1 class="text-3xl font-bold">' + escapeHtml(jobTitle) + '</h1>',
       '<p class="mt-2 text-slate-700">' + escapeHtml([company, location, jobType].filter(Boolean).join(' | ')) + '</p>',
       jobDescription ? '<section class="mt-4"><h2 class="font-semibold">Job description</h2>' + jobDescription + '</section>' : '',
-      '<a class="mt-6 inline-block text-blue-700 underline" href="/job-listings">Browse jobs</a></main>',
+      companyLink, relatedSection, browseLink, '</main>',
     ].join('');
     if (!isCrawler) return await serveJobApp(metadata, initialContent);
 
@@ -297,6 +317,7 @@ router.get('/jobs/:slug', async (req, res) => {
   <h1>${escapeHtml(pageTitle)}</h1>
   <p>${escapeHtml(description)}</p>
 ${jobDescription ? '<section><h2>Job description</h2>' + jobDescription + '</section>' : ''}
+  ${companyLink}${relatedSection}${browseLink}
   <a href="${escapeHtml(jobUrl)}">View Job on ZyncJobs</a>
 </body>
 </html>`;
