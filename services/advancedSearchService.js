@@ -1,6 +1,13 @@
-import { Op } from 'sequelize';
+import { Op, cast, col, where as sqlWhere } from 'sequelize';
 import Job from '../models/Job.js';
 import { haversineDistance } from '../utils/geocode.js';
+
+const escapePattern = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const wordPattern = value => `(^|[^[:alnum:]])${escapePattern(value)}($|[^[:alnum:]])`;
+const locationAliases = [
+  ['bangalore', 'bengaluru'], ['chennai', 'madras'], ['hyderabad', 'hyd', 'hy'],
+  ['gurgaon', 'gurugram'], ['muscat', 'musacat', 'muscut'], ['remote', 'wfh', 'work from home'],
+];
 
 export const advancedJobSearch = async (params = {}) => {
   const { query, location, jobType, workSetting, experienceLevel, salaryMin, salaryMax, skills,
@@ -13,14 +20,28 @@ export const advancedJobSearch = async (params = {}) => {
   const freshnessDays = freshnessValues.map(value => ({ '24h': 1, '48h': 2, '7d': 7 }[value])).filter(Boolean);
   if (freshnessDays.length) where.createdAt = { [Op.gte]: new Date(Date.now() - Math.max(...freshnessDays) * 86400000) };
 
-  if (query) {
-    where[Op.or] = [
-      { jobTitle: { [Op.iLike]: `%${query}%` } },
-      { company: { [Op.iLike]: `%${query}%` } },
-      { description: { [Op.iLike]: `%${query}%` } }
-    ];
+  if (typeof query === 'string' && query.trim()) {
+    const patterns = query.split(/\s+OR\s+/).map(term => term.trim()).filter(Boolean).map(wordPattern);
+    if (patterns.length) {
+      where[Op.or] = patterns.flatMap(pattern => [
+        { jobTitle: { [Op.iRegexp]: pattern } },
+        { company: { [Op.iRegexp]: pattern } },
+        { description: { [Op.iRegexp]: pattern } },
+        sqlWhere(cast(col('skills'), 'text'), { [Op.iRegexp]: pattern }),
+      ]);
+    }
   }
-  if (location) where.location = { [Op.iLike]: `%${location}%` };
+  if (typeof location === 'string' && location.trim()) {
+    for (const place of location.split(',').map(part => part.trim()).filter(Boolean)) {
+      const aliases = locationAliases.find(group => group.includes(place.toLowerCase())) || [place];
+      const matches = aliases.map(wordPattern).flatMap(pattern => [
+        { location: { [Op.iRegexp]: pattern } },
+        { country: { [Op.iRegexp]: pattern } },
+      ]);
+      if (aliases.includes('remote')) matches.push({ workSetting: 'Remote' });
+      where[Op.and].push({ [Op.or]: matches });
+    }
+  }
   if (workSetting) where.workSetting = workSetting;
   if (experienceLevel) where.experienceLevel = experienceLevel;
   if (salaryMin) where.salaryMax = { [Op.gte]: salaryMin };
@@ -73,7 +94,11 @@ export const advancedJobSearch = async (params = {}) => {
 };
 
 export const getSearchSuggestions = async (q, type = 'all') => {
-  const where = { isActive: true };
+  const where = {
+    isActive: true,
+    status: 'approved',
+    [Op.or]: [{ applicationDeadline: null }, { applicationDeadline: { [Op.gte]: new Date() } }],
+  };
   const suggestions = [];
 
   if (type === 'all' || type === 'title') {
