@@ -103,9 +103,17 @@ async function readListingTemplate() {
   return response.text();
 }
 
-router.get(['/job-listings', '/seo-pages/job-listings.html'], async (req, res) => {
+router.get(['/job-listings', '/seo-pages/job-listings.html', '/seo/job-listings/:filters'], async (req, res) => {
   try {
-    const readFilter = key => typeof req.query[key] === 'string' ? req.query[key].trim().slice(0, 120) : '';
+    let filters = req.query;
+    if (req.params.filters) {
+      const encoded = req.params.filters;
+      if (!/^(?:[0-9a-f]{2}){1,4096}$/.test(encoded)) {
+        return res.sendStatus(400);
+      }
+      filters = Object.fromEntries(new URLSearchParams(Buffer.from(encoded, 'hex').toString('utf8')));
+    }
+    const readFilter = key => typeof filters[key] === 'string' ? filters[key].trim().slice(0, 120) : '';
     const query = readFilter('q');
     const category = query ? '' : readFilter('category');
     const location = readFilter('location');
