@@ -1,4 +1,7 @@
 import express from 'express';
+import { injectJobListingResults, JOB_LISTING_RESULTS_MARKER } from '../utils/jobListingHtml.js';
+import { advancedJobSearch } from '../services/advancedSearchService.js';
+import { buildPublicJobSeo, toPublicJob } from '../utils/publicJob.js';
 import { Op } from 'sequelize';
 import fs from 'fs';
 import path from 'path';
@@ -65,6 +68,60 @@ function buildJobPosting(job, url, description) {
     }),
   };
 }
+
+function setPublicAppPolicy(res) {
+  const apiOrigin = new URL(process.env.BACKEND_URL || 'http://localhost:5000').origin;
+  const socketOrigin = apiOrigin.replace(/^http/, 'ws');
+  const policy = String(res.getHeader('Content-Security-Policy') || '');
+  if (policy) {
+    const scriptSources = "script-src 'self' https://cdn.tailwindcss.com https://www.googletagmanager.com https://unpkg.com";
+    const connectSources = `connect-src 'self' ${apiOrigin} ${socketOrigin} https://www.google-analytics.com`;
+    res.set('Content-Security-Policy', [
+      ...policy.split(';').filter(directive => !/^(script-src|connect-src)\s/.test(directive.trim())),
+      scriptSources,
+      connectSources,
+    ].join(';'));
+  }
+}
+
+async function readListingTemplate() {
+  const frontendRoot = process.env.FRONTEND_DIST_DIR || '/var/www/zyncjobs-frontend/dist';
+  try {
+    const template = await fs.promises.readFile(path.join(frontendRoot, 'seo-pages', 'job-listings.html'), 'utf8');
+    if (template.includes(JOB_LISTING_RESULTS_MARKER)) return template;
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  // Direct requests for the template use the static frontend origin.
+  const response = await fetch(new URL('/seo-pages/job-listings.html', getPublicSiteOrigin()), {
+    redirect: 'error',
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok || !response.headers.get('content-type')?.includes('text/html')) {
+    throw new Error('Job listing template unavailable');
+  }
+  return response.text();
+}
+
+router.get(['/job-listings', '/seo-pages/job-listings.html'], async (req, res) => {
+  try {
+    const readFilter = key => typeof req.query[key] === 'string' ? req.query[key].trim().slice(0, 120) : '';
+    const query = readFilter('q');
+    const category = query ? '' : readFilter('category');
+    const location = readFilter('location');
+    const [template, { jobs }] = await Promise.all([
+      readListingTemplate(),
+      advancedJobSearch({ query, location, category, limit: 20 }),
+    ]);
+    const html = injectJobListingResults(template, jobs, category);
+    setPublicAppPolicy(res);
+    res.set('Cache-Control', 'public, max-age=0, s-maxage=60');
+    return res.type('html').send(html);
+  } catch (error) {
+    console.error('Job listings rendering failed:', error.message);
+    return res.status(503).set('Retry-After', '60').type('text').send('Job listings temporarily unavailable.');
+  }
+});
 
 router.get('/sitemap-jobs.xml', async (_req, res) => {
   try {
@@ -173,18 +230,7 @@ router.get('/jobs/:slug', async (req, res) => {
     // (nginx proxies /jobs/* to us, so we must serve the SPA ourselves)
     const serveJobApp = async (metadata = '', initialContent = '') => {
       // The SPA uses the public API and its existing external script dependencies.
-      const apiOrigin = new URL(process.env.BACKEND_URL || 'http://localhost:5000').origin;
-      const socketOrigin = apiOrigin.replace(/^http/, 'ws');
-      const policy = String(res.getHeader('Content-Security-Policy') || '');
-      if (policy) {
-        const scriptSources = "script-src 'self' https://cdn.tailwindcss.com https://www.googletagmanager.com https://unpkg.com";
-        const connectSources = `connect-src 'self' ${apiOrigin} ${socketOrigin} https://www.google-analytics.com`;
-        res.set('Content-Security-Policy', [
-          ...policy.split(';').filter(directive => !/^(script-src|connect-src)\s/.test(directive.trim())),
-          scriptSources,
-          connectSources,
-        ].join(';'));
-      }
+      setPublicAppPolicy(res);
       const frontendRoot = process.env.FRONTEND_DIST_DIR || '/var/www/zyncjobs-frontend/dist';
       const indexPath = path.join(frontendRoot, 'index.html');
       let shell;
@@ -237,16 +283,15 @@ router.get('/jobs/:slug', async (req, res) => {
     const company = job.company || 'ZyncJobs';
     const location = job.location || '';
     const jobType = Array.isArray(job.jobType) ? job.jobType.join(', ') : (job.jobType || '');
-    const experience = job.experienceRange || job.experienceLevel || '';
-    const jobSections = [job.description, job.responsibilities, job.requirements].map(jobText).filter(Boolean);
+    const publicJob = toPublicJob(job);
+    const jobSections = [publicJob.description, publicJob.responsibilities, publicJob.requirements].map(jobText).filter(Boolean);
     const jobDescription = jobSections.map(part => '<p>' + escapeHtml(part) + '</p>').join('');
-    const description = [company, location, jobSections[0] || jobType].filter(Boolean).join(' | ').slice(0, 160);
+    const { title: pageTitle, description } = buildPublicJobSeo(publicJob);
 
     const imageOrigin = process.env.BACKEND_URL || `http://localhost:${process.env.PORT || 5000}`;
     const ogImage = isWhatsAppShare
       ? new URL('/images/zyncjobs-og-image.png', frontendUrl).href
       : new URL('/og/zyncjobs-card-logo.png', imageOrigin).href;
-    const pageTitle = [`${jobTitle} at ${company}`, location, experience].filter(Boolean).join(' - ');
 
     const previewTitle = isWhatsAppShare ? 'ZyncJobs' : pageTitle;
     const previewDescription = isWhatsAppShare ? '' : description;

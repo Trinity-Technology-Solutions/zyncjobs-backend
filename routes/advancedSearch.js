@@ -1,4 +1,5 @@
 import express from 'express';
+import { toPublicJob } from '../utils/publicJob.js';
 import { advancedJobSearch, getSearchSuggestions } from '../services/advancedSearchService.js';
 import { getSmartRecommendations, getSimilarJobs, getTrendingJobs } from '../services/recommendationService.js';
 import Job from '../models/Job.js';
@@ -11,7 +12,7 @@ router.post('/advanced', async (req, res) => {
     const searchParams = req.body;
     console.log('Search params:', searchParams);
     const result = await advancedJobSearch(searchParams);
-    res.json(result);
+    res.json({ ...result, jobs: result.jobs.map(toPublicJob) });
   } catch (error) {
     console.error('Advanced search error:', error.message);
     console.error('Stack:', error.stack);
@@ -42,7 +43,7 @@ router.get('/recommendations/:userId', async (req, res) => {
     const { limit = 10 } = req.query;
     
     const recommendations = await getSmartRecommendations(userId, parseInt(limit));
-    res.json(recommendations);
+    res.json(recommendations.map(toPublicJob));
   } catch (error) {
     console.error('Recommendations error:', error);
     res.status(500).json({ error: error.message });
@@ -56,7 +57,7 @@ router.get('/similar/:jobId', async (req, res) => {
     const { limit = 5 } = req.query;
     
     const similarJobs = await getSimilarJobs(jobId, parseInt(limit));
-    res.json(similarJobs);
+    res.json(similarJobs.map(toPublicJob));
   } catch (error) {
     console.error('Similar jobs error:', error);
     res.status(500).json({ error: error.message });
@@ -68,7 +69,7 @@ router.get('/trending', async (req, res) => {
   try {
     const { limit = 10 } = req.query;
     const trendingJobs = await getTrendingJobs(parseInt(limit));
-    res.json(trendingJobs);
+    res.json(trendingJobs.map(toPublicJob));
   } catch (error) {
     console.error('Trending jobs error:', error);
     res.status(500).json({ error: error.message });
@@ -108,7 +109,7 @@ router.post('/radius', async (req, res) => {
       page,
       limit
     });
-    res.json(result);
+    res.json({ ...result, jobs: result.jobs.map(toPublicJob) });
   } catch (error) {
     console.error('Radius search error:', error);
     res.status(500).json({ error: error.message });

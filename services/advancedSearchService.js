@@ -1,4 +1,4 @@
-import { Op, cast, col, where as sqlWhere } from 'sequelize';
+import { Op, cast, col, fn, where as sqlWhere } from 'sequelize';
 import Job from '../models/Job.js';
 import { haversineDistance } from '../utils/geocode.js';
 
@@ -10,7 +10,7 @@ const locationAliases = [
 ];
 
 export const advancedJobSearch = async (params = {}) => {
-  const { query, location, jobType, workSetting, experienceLevel, salaryMin, salaryMax, skills,
+  const { query, location, category, jobType, workSetting, experienceLevel, salaryMin, salaryMax, skills,
     coordinates, radius, freshness, page = 1, limit = 20 } = params;
 
   const where = { isActive: true, status: 'approved', [Op.and]: [{ [Op.or]: [{ applicationDeadline: null }, { applicationDeadline: { [Op.gte]: new Date() } }] }] };
@@ -41,6 +41,9 @@ export const advancedJobSearch = async (params = {}) => {
       if (aliases.includes('remote')) matches.push({ workSetting: 'Remote' });
       where[Op.and].push({ [Op.or]: matches });
     }
+  }
+  if (typeof category === 'string' && category.trim()) {
+    where[Op.and].push(sqlWhere(fn('lower', fn('trim', col('jobCategory'))), category.trim().toLowerCase()));
   }
   if (workSetting) where.workSetting = workSetting;
   if (experienceLevel) where.experienceLevel = experienceLevel;

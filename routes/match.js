@@ -1,5 +1,6 @@
 import { Op } from 'sequelize';
 import express from 'express';
+import { toPublicJob } from '../utils/publicJob.js';
 import vectorService from '../services/vectorService.js';
 import Profile from '../models/Profile.js';
 import Job from '../models/Job.js';
@@ -43,7 +44,7 @@ router.post('/jobs', async (req, res) => {
     if (!queryText) return res.status(400).json({ error: 'Provide text or userId' });
 
     const matches = await vectorService.findSimilarJobs(queryText, parseInt(limit));
-    res.json({ matches, total: matches.length });
+    res.json({ matches: matches.map(toPublicJob), total: matches.length });
   } catch (e) {
     console.error('match/jobs error:', e.message);
     res.status(500).json({ error: e.message });
@@ -95,7 +96,7 @@ router.get('/recommendations/:userId', async (req, res) => {
   try {
     const { limit = 10 } = req.query;
     const jobs = await getSmartRecommendations(req.params.userId, parseInt(limit));
-    res.json({ jobs, total: jobs.length });
+    res.json({ jobs: jobs.map(toPublicJob), total: jobs.length });
   } catch (e) {
     console.error('match/recommendations error:', e.message);
     res.status(500).json({ error: e.message });
@@ -107,7 +108,7 @@ router.get('/similar/:jobId', async (req, res) => {
   try {
     const { limit = 5 } = req.query;
     const jobs = await getSimilarJobs(req.params.jobId, parseInt(limit));
-    res.json({ jobs, total: jobs.length });
+    res.json({ jobs: jobs.map(toPublicJob), total: jobs.length });
   } catch (e) {
     console.error('match/similar error:', e.message);
     res.status(500).json({ error: e.message });

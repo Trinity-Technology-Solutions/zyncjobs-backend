@@ -1,4 +1,5 @@
 import express from 'express';
+import { buildPublicJobSeo, toPublicJob } from '../utils/publicJob.js';
 import { body, validationResult } from 'express-validator';
 import multer from 'multer';
 import { normalizeScreeningQuestions } from '../utils/screeningQuestions.js';
@@ -79,8 +80,8 @@ router.get('/slug/:slug', async (req, res) => {
   try {
     const job = await Job.findOne({ where: { slug: req.params.slug, isActive: true } });
     if (!job) return res.status(404).json({ error: 'Job not found' });
-    const jobJson = job.toJSON();
-    res.json({ ...jobJson, companyLogo: await getCompanyLogo(job.company, job.companyLogo, job.companyId), jobHeaderImage: jobJson.jobHeaderImage || getJobHeaderImage(job.jobTitle, job.skills || []), salary: { min: jobJson.salaryMin, max: jobJson.salaryMax, currency: jobJson.currency || 'USD' } });
+    const jobJson = toPublicJob(job);
+    res.json({ ...jobJson, seo: buildPublicJobSeo(jobJson), companyLogo: await getCompanyLogo(job.company, job.companyLogo, job.companyId), jobHeaderImage: jobJson.jobHeaderImage || getJobHeaderImage(job.jobTitle, job.skills || []), salary: { min: jobJson.salaryMin, max: jobJson.salaryMax, currency: jobJson.currency || 'USD' } });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -359,7 +360,7 @@ router.get('/', async (req, res) => {
     });
 
     const result = await Promise.all(jobs.map(async job => {
-      const jobJson = job.toJSON();
+      const jobJson = toPublicJob(job);
       return {
         ...jobJson,
         jobCode: formatJobCode(job.positionId, job.company),
@@ -380,8 +381,13 @@ router.get('/', async (req, res) => {
 });
 
 // GET /api/jobs/employer/:employerId - Get jobs by employer ID
-router.get('/employer/:employerId', async (req, res) => {
+router.get('/employer/:employerId', authenticateToken, async (req, res) => {
   try {
+    const isAdmin = ['admin', 'super_admin'].includes(req.user.role);
+    if (!isAdmin && req.user.employerId !== req.params.employerId) {
+      return res.status(403).json({ error: 'Employer access required' });
+    }
+    res.set('Cache-Control', 'private, no-store');
     const jobs = await Job.findAll({
       where: {
         employerId: req.params.employerId,
@@ -406,9 +412,21 @@ router.get('/employer/:employerId', async (req, res) => {
 });
 
 // GET /api/jobs/employer/email/:email - Get jobs by employer email (company-wide)
-router.get('/employer/email/:email', async (req, res) => {
+router.get('/employer/email/:email', authenticateToken, async (req, res) => {
   try {
-    let employerEmail = req.params.email;
+    const employerEmail = req.params.email.trim().toLowerCase();
+    const callerEmail = String(req.user.email || '').trim().toLowerCase();
+    const isAdmin = ['admin', 'super_admin'].includes(req.user.role);
+
+    if (!isAdmin && callerEmail !== employerEmail) {
+      const membership = await TeamMember.findOne({
+        where: { memberEmail: callerEmail, employerId: employerEmail, status: 'active' },
+      });
+      if (!membership || membership.role === 'Viewer') {
+        return res.status(403).json({ error: 'Employer access required' });
+      }
+    }
+    res.set('Cache-Control', 'private, no-store');
 
     // For team members: auto-resolve to owner email
     const teamRecord = await TeamMember.findOne({
@@ -624,9 +642,9 @@ router.get('/position/:positionId', async (req, res) => {
   try {
     const job = await Job.findOne({ where: { positionId: req.params.positionId, isActive: true } });
     if (!job) return res.status(404).json({ error: 'Job not found' });
-    const jobJson = job.toJSON();
+    const jobJson = toPublicJob(job);
     res.json({
-      ...jobJson,
+      ...jobJson, seo: buildPublicJobSeo(jobJson),
       jobCode: formatJobCode(job.positionId, job.company),
       companyLogo: await getCompanyLogo(job.company, job.companyLogo, job.companyId),
       jobHeaderImage: jobJson.jobHeaderImage || getJobHeaderImage(job.jobTitle, job.skills || []),
@@ -665,7 +683,7 @@ router.get('/search/query', async (req, res) => {
     });
 
     const jobsWithLogos = await Promise.all(jobs.map(async job => {
-      const jobJson = job.toJSON();
+      const jobJson = toPublicJob(job);
       return {
         ...jobJson,
         jobCode: formatJobCode(job.positionId, job.company),
@@ -710,7 +728,7 @@ router.get('/search', async (req, res) => {
     });
 
     const jobsWithLogos = await Promise.all(jobs.map(async job => {
-      const jobJson = job.toJSON();
+      const jobJson = toPublicJob(job);
       return {
         ...jobJson,
         jobCode: formatJobCode(job.positionId, job.company),
@@ -1131,9 +1149,9 @@ router.get('/:id', async (req, res) => {
       job = await Job.findOne({ where: { positionId: req.params.id, isActive: true } });
     }
     if (!job) return res.status(404).json({ error: 'Job not found' });
-    const jobJson = job.toJSON();
+    const jobJson = toPublicJob(job);
     res.json({
-      ...jobJson,
+      ...jobJson, seo: buildPublicJobSeo(jobJson),
       jobCode: formatJobCode(job.positionId, job.company),
       companyLogo: await getCompanyLogo(job.company, job.companyLogo, job.companyId),
       jobHeaderImage: jobJson.jobHeaderImage || getJobHeaderImage(job.jobTitle, job.skills || []),
