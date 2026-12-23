@@ -1,7 +1,7 @@
 import express from 'express';
-import { injectJobListingResults, JOB_LISTING_RESULTS_MARKER } from '../utils/jobListingHtml.js';
+import { hasJobListingResultsSlot, injectJobListingResults } from '../utils/jobListingHtml.js';
 import { advancedJobSearch } from '../services/advancedSearchService.js';
-import { buildPublicJobAddress, buildPublicJobBaseSalary, buildPublicJobDescriptionParts, buildPublicJobSeo, toPublicJob } from '../utils/publicJob.js';
+import { buildPublicJobAddress, buildPublicJobBaseSalary, buildPublicJobDescriptionParts, buildPublicJobSeo, publicProfileText, toPublicJob } from '../utils/publicJob.js';
 import { Op } from 'sequelize';
 import fs from 'fs';
 import path from 'path';
@@ -82,11 +82,120 @@ function setPublicAppPolicy(res) {
   }
 }
 
+async function servePublicApp(res, metadata = '', initialContent = '') {
+  // The SPA uses the public API and its existing external script dependencies.
+  setPublicAppPolicy(res);
+  const frontendRoot = process.env.FRONTEND_DIST_DIR || '/var/www/zyncjobs-frontend/dist';
+  const indexPath = path.join(frontendRoot, 'index.html');
+  let shell;
+  if (fs.existsSync(indexPath)) {
+    shell = await fs.promises.readFile(indexPath, 'utf8');
+  } else {
+    const indexUrl = new URL('/index.html', getPublicSiteOrigin());
+    const index = await fetch(indexUrl, { redirect: 'error', signal: AbortSignal.timeout(5000) });
+    if (!index.ok || !index.headers.get('content-type')?.includes('text/html')) {
+      return res.status(503).send('Page temporarily unavailable');
+    }
+    shell = await index.text();
+  }
+
+  if (metadata) {
+    shell = shell
+      .replace(/<title\b[^>]*>[\s\S]*?<\/title>/gi, '')
+      .replace(/<meta\b(?=[^>]*\b(?:property|name)=["'](?:og:[^"']+|twitter:[^"']+|description)["'])[^>]*>/gi, '')
+      .replace(/<link\b(?=[^>]*\brel=["']canonical["'])[^>]*>/gi, '')
+      .replace(/<\/head>/i, () => `${metadata}</head>`);
+  }
+  if (initialContent && shell.includes('<!-- seo-content-start -->')) {
+    shell = shell
+      .replace(/<!-- seo-content-start -->[\s\S]*?<!-- seo-content-end -->/, () => initialContent)
+      .replace(/<noscript>[\s\S]*?<\/noscript>/i, '');
+  }
+  return res.type('html').send(shell);
+}
+
+router.get('/seo/company-details/:company', async (req, res) => {
+  try {
+    const encoded = req.params.company;
+    if (!/^(?:[0-9a-f]{2}){1,1020}$/.test(encoded)) return res.sendStatus(404);
+    const name = Buffer.from(encoded, 'hex').toString('utf8');
+    const company = await Company.findOne({
+      attributes: ['name', 'description', 'industry', 'headquarters', 'location'],
+      where: Company.sequelize.where(Company.sequelize.fn('lower', Company.sequelize.col('name')), name.toLowerCase()),
+    });
+    if (!company) {
+      return res.status(404).set('X-Robots-Tag', 'noindex').type('html')
+        .send('<!doctype html><title>Company not found | ZyncJobs</title><h1>Company not found</h1><a href="/companies">Browse companies</a>');
+    }
+
+    const origin = getPublicSiteOrigin();
+    const canonical = new URL('/company-details?company=' + encodeURIComponent(company.name), origin).href;
+    if (name !== company.name) return res.redirect(301, canonical);
+    const title = company.name + ' | Company Profile & Jobs | ZyncJobs';
+    const description = 'Explore ' + company.name + ' on ZyncJobs. View the company profile, open jobs, and employee reviews.';
+    const schema = {
+      '@context': 'https://schema.org',
+      '@type': 'BreadcrumbList',
+      itemListElement: [
+        { '@type': 'ListItem', position: 1, name: 'Companies', item: new URL('/companies', origin).href },
+        { '@type': 'ListItem', position: 2, name: company.name, item: canonical },
+      ],
+    };
+    const metadata = [
+      '<title>' + escapeHtml(title) + '</title>',
+      '<meta name="description" content="' + escapeHtml(description) + '">',
+      '<link rel="canonical" href="' + escapeHtml(canonical) + '">',
+      '<meta property="og:type" content="website">',
+      '<meta property="og:site_name" content="ZyncJobs">',
+      '<meta name="twitter:card" content="summary_large_image">',
+      ...['og', 'twitter'].flatMap(namespace => [
+        ['title', title],
+        ['description', description],
+        ['url', canonical],
+        ['image', new URL('/images/zyncjobs-og-image.png', origin).href],
+      ].map(([key, value]) => '<meta ' + (namespace === 'og' ? 'property' : 'name') +
+        '="' + namespace + ':' + key + '" content="' + escapeHtml(value) + '">')),
+      '<script type="application/ld+json">' + JSON.stringify(schema).replace(/</g, '\\u003c') + '</script>',
+    ].join('\n');
+    const openJobs = await Job.findAll({
+      attributes: ['slug', 'jobTitle', 'title'],
+      where: {
+        company: company.name, isActive: true, status: 'approved', slug: { [Op.ne]: null },
+        [Op.or]: [{ applicationDeadline: null }, { applicationDeadline: { [Op.gte]: new Date() } }],
+      },
+      order: [['updatedAt', 'DESC']],
+      limit: 8,
+    });
+    const facts = [company.industry, company.headquarters || company.location].map(publicProfileText).filter(Boolean);
+    const about = publicProfileText(company.description);
+    const jobLinks = openJobs.flatMap(job => {
+      const jobTitle = publicProfileText(job.jobTitle || job.title);
+      return job.slug && jobTitle ? [
+        '<li><a href="/jobs/' + encodeURIComponent(job.slug) + '">' + escapeHtml(jobTitle) + '</a></li>',
+      ] : [];
+    }).join('');
+    const content = [
+      '<main class="mx-auto max-w-4xl px-6 py-16">',
+      '<h1 class="text-3xl font-bold">' + escapeHtml(company.name) + '</h1>',
+      facts.length ? '<p class="mt-2">' + escapeHtml(facts.join(' | ')) + '</p>' : '',
+      about ? '<section class="mt-6"><h2>About the company</h2><p>' + escapeHtml(about) + '</p></section>' : '',
+      '<section class="mt-6"><h2>Open jobs</h2>',
+      jobLinks ? '<ul>' + jobLinks + '</ul>' : '<p>No open jobs are currently listed.</p>',
+      '</section><nav class="mt-6"><a href="/companies">Browse companies</a> <a href="/job-listings">Browse jobs</a></nav></main>',
+    ].join('');
+    res.set('Cache-Control', 'public, max-age=0, s-maxage=60');
+    return await servePublicApp(res, metadata, content);
+  } catch (error) {
+    console.error('Company page rendering failed:', error.message);
+    return res.status(503).set('Retry-After', '60').type('text').send('Company page temporarily unavailable.');
+  }
+});
+
 async function readListingTemplate() {
   const frontendRoot = process.env.FRONTEND_DIST_DIR || '/var/www/zyncjobs-frontend/dist';
   try {
     const template = await fs.promises.readFile(path.join(frontendRoot, 'seo-pages', 'job-listings.html'), 'utf8');
-    if (template.includes(JOB_LISTING_RESULTS_MARKER)) return template;
+    if (hasJobListingResultsSlot(template)) return template;
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
@@ -234,38 +343,6 @@ router.get('/jobs/:slug', async (req, res) => {
 
     // Regular users — serve the React SPA index.html directly
     // (nginx proxies /jobs/* to us, so we must serve the SPA ourselves)
-    const serveJobApp = async (metadata = '', initialContent = '') => {
-      // The SPA uses the public API and its existing external script dependencies.
-      setPublicAppPolicy(res);
-      const frontendRoot = process.env.FRONTEND_DIST_DIR || '/var/www/zyncjobs-frontend/dist';
-      const indexPath = path.join(frontendRoot, 'index.html');
-      let shell;
-      if (fs.existsSync(indexPath)) {
-        shell = await fs.promises.readFile(indexPath, 'utf8');
-      } else {
-        const indexUrl = new URL('/index.html', frontendUrl);
-        const index = await fetch(indexUrl, { redirect: 'error', signal: AbortSignal.timeout(5000) });
-        if (!index.ok || !index.headers.get('content-type')?.includes('text/html')) {
-          return res.status(503).send('Job page temporarily unavailable');
-        }
-        shell = await index.text();
-      }
-
-      if (metadata) {
-        shell = shell
-          .replace(/<title\b[^>]*>[\s\S]*?<\/title>/gi, '')
-          .replace(/<meta\b(?=[^>]*\b(?:property|name)=["'](?:og:[^"']+|twitter:[^"']+|description)["'])[^>]*>/gi, '')
-          .replace(/<link\b(?=[^>]*\brel=["']canonical["'])[^>]*>/gi, '')
-          .replace(/<\/head>/i, () => `${metadata}</head>`);
-      }
-      if (initialContent && shell.includes('<!-- seo-content-start -->')) {
-        shell = shell
-          .replace(/<!-- seo-content-start -->[\s\S]*?<!-- seo-content-end -->/, () => initialContent)
-          .replace(/<noscript>[\s\S]*?<\/noscript>/i, '');
-      }
-      return res.type('html').send(shell);
-    };
-
     // Resolve the job for both browser and crawler requests. — look up job and return OG HTML
     let job = await Job.findOne({ where: { slug } });
     if (!job && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(slug)) {
@@ -276,7 +353,7 @@ router.get('/jobs/:slug', async (req, res) => {
     const deadline = job?.applicationDeadline ? new Date(job.applicationDeadline).getTime() : Infinity;
     if (!job?.isActive || job.status !== 'approved' || !(deadline >= Date.now())) {
       res.status(404).set('X-Robots-Tag', 'noindex');
-      if (!isCrawler) return await serveJobApp();
+      if (!isCrawler) return await servePublicApp(res);
       return res.type('html').send('<!doctype html><title>Job not found | ZyncJobs</title><h1>Job not found</h1><a href="/job-listings">Browse jobs</a>');
     }
 
@@ -356,7 +433,7 @@ router.get('/jobs/:slug', async (req, res) => {
       jobDescription ? '<section class="mt-4"><h2 class="font-semibold">Job description</h2>' + jobDescription + '</section>' : '',
       companyLink, relatedSection, browseLink, '</main>',
     ].join('');
-    if (!isCrawler) return await serveJobApp(metadata, initialContent);
+    if (!isCrawler) return await servePublicApp(res, metadata, initialContent);
 
     const html = `<!DOCTYPE html>
 <html lang="en">

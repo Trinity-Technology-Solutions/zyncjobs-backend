@@ -13,6 +13,26 @@ import { sequelize } from '../config/postgresql.js';
 
 const router = express.Router();
 
+const publicCompanyFields = [
+  'id', 'name', 'domain', 'logo', 'description', 'industry', 'size', 'website',
+  'location', 'tagline', 'foundedYear', 'companyType', 'companySize', 'headquarters',
+  'companyWebsite', 'benefits', 'socialLinks', 'additionalLocations', 'cinNumber',
+  'phoneNumber', 'companyPhotos', 'verified', 'gstNumber', 'registrationNumber',
+  'verificationStatus', 'verifiedAt', 'profileCompleted', 'createdAt', 'updatedAt',
+];
+
+function formatPublicCompany(company) {
+  const fields = Object.fromEntries(publicCompanyFields
+    .filter(field => Object.hasOwn(company, field))
+    .map(field => [field, company[field]]));
+  return formatCompanyWithLogo(fields);
+}
+
+function authenticateCompanyLookup(req, res, next) {
+  if (req.get('Authorization')) return auth(req, res, next);
+  return next();
+}
+
 // Configure multer for file uploads
 const storage = multer.memoryStorage();
 const upload = multer({
@@ -358,7 +378,7 @@ router.get('/', async (req, res) => {
       const companyData = company.toJSON();
       const name = companyData.name;
       return {
-        ...formatCompanyWithLogo(companyData),
+        ...formatPublicCompany(companyData),
         // Basic fields
         name: companyData.name,
         industry: companyData.industry,
@@ -378,7 +398,6 @@ router.get('/', async (req, res) => {
         locations: companyData.additionalLocations || [],
         gstNumber: companyData.gstNumber,
         cinNumber: companyData.cinNumber,
-        companyEmail: companyData.companyEmail,
         phoneNumber: companyData.phoneNumber,
         companyPhotos: companyData.companyPhotos || [],
         // Calculated fields
@@ -417,7 +436,7 @@ router.get('/logo/:companyName', async (req, res) => {
     
     if (company) {
       const companyData = company.toJSON();
-      res.json(formatCompanyWithLogo(companyData));
+      res.json(formatPublicCompany(companyData));
     } else {
       res.status(404).json({ error: 'Company not found' });
     }
@@ -506,7 +525,7 @@ router.post('/', async (req, res) => {
       });
       return res.json({
         success: true,
-        company: formatCompanyWithLogo(existingCompany.toJSON()),
+        company: formatPublicCompany(existingCompany.toJSON()),
         message: 'Company profile updated'
       });
     }
@@ -551,7 +570,7 @@ router.post('/', async (req, res) => {
     
     res.status(201).json({
       success: true,
-      company: formatCompanyWithLogo(companyData),
+      company: formatPublicCompany(companyData),
       message: 'Company profile created successfully'
     });
   } catch (error) {
@@ -565,7 +584,8 @@ router.post('/', async (req, res) => {
 });
 
 // GET /api/companies/by-domain/:domain - Get company by domain
-router.get('/by-domain/:domain', async (req, res) => {
+router.get('/by-domain/:domain', authenticateCompanyLookup, async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
   try {
     const { domain } = req.params;
     
@@ -610,7 +630,7 @@ router.get('/by-domain/:domain', async (req, res) => {
     ]);
     
     res.json({
-      ...formatCompanyWithLogo(companyData),
+      ...formatPublicCompany(companyData),
       // Basic fields
       name: companyData.name,
       companyName: companyData.name,
@@ -631,10 +651,10 @@ router.get('/by-domain/:domain', async (req, res) => {
       locations: companyData.additionalLocations || [],
       gstNumber: companyData.gstNumber,
       cinNumber: companyData.cinNumber,
-      companyEmail: companyData.companyEmail,
       phoneNumber: companyData.phoneNumber,
       companyPhotos: companyData.companyPhotos || [],
-      employerEmail: companyData.createdBy,
+      isCompanyCreator: Boolean(req.user?.email && companyData.createdBy &&
+        req.user.email.trim().toLowerCase() === companyData.createdBy.trim().toLowerCase()),
       domain: companyData.domain,
       // Calculated fields
       openPositions: jobCount,
@@ -855,7 +875,7 @@ router.get('/:id', async (req, res) => {
     ]);
 
     res.json({
-      ...formatCompanyWithLogo(companyData),
+      ...formatPublicCompany(companyData),
       // Basic fields
       name: companyData.name,
       industry: companyData.industry,
@@ -875,7 +895,6 @@ router.get('/:id', async (req, res) => {
       locations: companyData.additionalLocations || [],
       gstNumber: companyData.gstNumber,
       cinNumber: companyData.cinNumber,
-      companyEmail: companyData.companyEmail,
       phoneNumber: companyData.phoneNumber,
       companyPhotos: companyData.companyPhotos || [],
       // Calculated fields
@@ -923,7 +942,7 @@ router.put('/:id', async (req, res) => {
     const updatedCompany = await company.reload();
     
     const companyData = updatedCompany.toJSON();
-    res.json(formatCompanyWithLogo(companyData));
+    res.json(formatPublicCompany(companyData));
   } catch (error) {
     console.error('Error updating company:', error);
     res.status(500).json({ error: 'Failed to update company' });

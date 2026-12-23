@@ -1,12 +1,17 @@
 export const JOB_LISTING_RESULTS_MARKER = '<!-- seo-job-listings-results -->';
 
+const renderedJobListingSection = /<section\b[^>]*\baria-labelledby="seo-open-jobs-heading"[^>]*>[\s\S]*?<\/section>/i;
+
+export function hasJobListingResultsSlot(template) {
+  return template.includes(JOB_LISTING_RESULTS_MARKER) || renderedJobListingSection.test(template);
+}
+
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, character => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 })[character]);
 
 export function injectJobListingResults(template, jobs, category = '') {
-  const marker = JOB_LISTING_RESULTS_MARKER;
-  if (!template.includes(marker)) throw new Error('Job listing template marker is missing');
+  if (!hasJobListingResultsSlot(template)) throw new Error('Job listing template results section is missing');
 
   const results = jobs.flatMap(job => {
     const identifier = job.slug || job.id;
@@ -24,5 +29,6 @@ export function injectJobListingResults(template, jobs, category = '') {
     '<h2 id="seo-open-jobs-heading" class="text-2xl font-bold">' + escapeHtml(heading) + '</h2>' +
     (results.length ? '<ul class="grid gap-4 sm:grid-cols-2">' + results.join('') + '</ul>' :
       '<p>No open jobs match this search.</p>') + '</section>';
-  return template.replace(marker, () => content);
+  const slot = template.includes(JOB_LISTING_RESULTS_MARKER) ? JOB_LISTING_RESULTS_MARKER : renderedJobListingSection;
+  return template.replace(slot, () => content);
 }

@@ -43,6 +43,10 @@ function plainText(value) {
     .trim();
 }
 
+export function publicProfileText(value) {
+  return removeContactEmails(plainText(value)).replace(/\s+/g, ' ').trim();
+}
+
 function descriptionBlocks(value) {
   return String(value || '')
     .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
