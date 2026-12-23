@@ -1,7 +1,7 @@
 import express from 'express';
 import { injectJobListingResults, JOB_LISTING_RESULTS_MARKER } from '../utils/jobListingHtml.js';
 import { advancedJobSearch } from '../services/advancedSearchService.js';
-import { buildPublicJobSeo, toPublicJob } from '../utils/publicJob.js';
+import { buildPublicJobDescriptionParts, buildPublicJobSeo, toPublicJob } from '../utils/publicJob.js';
 import { Op } from 'sequelize';
 import fs from 'fs';
 import path from 'path';
@@ -30,11 +30,6 @@ function getPublicSiteOrigin() {
   const url = new URL(getPrimaryFrontendUrl());
   return /^(www\.)?zyncjobs\.com$/i.test(url.hostname) ? 'https://www.zyncjobs.com' : url.origin;
 }
-
-const jobText = value => String(value || '')
-  .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
-  .replace(/<[^>]+>/g, ' ')
-  .replace(/\s+/g, ' ').trim();
 
 function buildJobPosting(job, url, description) {
   const title = job.jobTitle || job.title;
@@ -292,7 +287,7 @@ router.get('/jobs/:slug', async (req, res) => {
     const location = job.location || '';
     const jobType = Array.isArray(job.jobType) ? job.jobType.join(', ') : (job.jobType || '');
     const publicJob = toPublicJob(job);
-    const jobSections = [publicJob.description, publicJob.responsibilities, publicJob.requirements].map(jobText).filter(Boolean);
+    const jobSections = buildPublicJobDescriptionParts(publicJob);
     const jobDescription = jobSections.map(part => '<p>' + escapeHtml(part) + '</p>').join('');
     const { title: pageTitle, description } = buildPublicJobSeo(publicJob);
 

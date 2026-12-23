@@ -1,6 +1,6 @@
 ﻿import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildPublicJobSeo, toPublicJob } from '../utils/publicJob.js';
+import { buildPublicJobDescriptionParts, buildPublicJobSeo, toPublicJob } from '../utils/publicJob.js';
 
 test('public job responses include role details and exclude recruiter and internal form data', () => {
   const raw = {
@@ -40,4 +40,28 @@ test('long descriptions stop at a word boundary', () => {
   assert.ok(description.length <= 160);
   assert.ok(description.endsWith('\u2026'));
   assert.equal(unbounded[description.length - 1], ' ');
+});
+
+test('job descriptions do not repeat responsibility and requirement blocks', () => {
+  const responsibilities = 'Manage the full cycle: requirement understanding, sourcing, screening, interview scheduling, offer, and onboarding.';
+  const requirements = 'Strong sourcing, screening, and closing skills.';
+  const parts = buildPublicJobDescriptionParts({
+    description: `<p>About the role.</p><h3>Responsibilities</h3><ul><li>${responsibilities}</li></ul><p>${responsibilities}</p><h3>Requirements</h3><ul><li>${requirements}</li></ul>`,
+    responsibilities,
+    requirements,
+  });
+
+  assert.equal(parts.filter(part => part === responsibilities).length, 1);
+  assert.equal(parts.filter(part => part === requirements).length, 1);
+});
+
+test('structured job requirements replace near-duplicate typo blocks', () => {
+  const correctRequirement = '4 to 5 years experience supporting senior management or a CEO.';
+  const parts = buildPublicJobDescriptionParts({
+    description: '<p>Job Specification</p><ul><li>to 5 years experience supporting senior management or a CEO.</li></ul>',
+    requirements: correctRequirement,
+  });
+
+  assert.ok(parts.includes(correctRequirement));
+  assert.ok(!parts.includes('to 5 years experience supporting senior management or a CEO.'));
 });

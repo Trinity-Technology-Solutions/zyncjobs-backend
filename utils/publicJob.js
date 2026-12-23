@@ -43,6 +43,74 @@ function plainText(value) {
     .trim();
 }
 
+function descriptionBlocks(value) {
+  return String(value || '')
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|li|h[1-6]|div|ul|ol|section|article)\s*>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .split(/\r?\n/)
+    .map(plainText)
+    .filter(Boolean);
+}
+
+function normalizedDescriptionBlock(value) {
+  return plainText(value).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+function sameDescriptionBlock(left, right) {
+  const normalizedLeft = normalizedDescriptionBlock(left);
+  const normalizedRight = normalizedDescriptionBlock(right);
+  if (!normalizedLeft || !normalizedRight) return false;
+  if (normalizedLeft === normalizedRight) return true;
+  if (
+    Math.min(normalizedLeft.length, normalizedRight.length) >= 60 &&
+    (normalizedLeft.includes(normalizedRight) || normalizedRight.includes(normalizedLeft))
+  ) return true;
+
+  const leftWords = new Set(normalizedLeft.split(' '));
+  const rightWords = new Set(normalizedRight.split(' '));
+  if (Math.min(leftWords.size, rightWords.size) < 5 || Math.abs(leftWords.size - rightWords.size) > 2) {
+    return false;
+  }
+  const sharedWords = [...leftWords].filter(word => rightWords.has(word)).length;
+  return sharedWords / Math.max(leftWords.size, rightWords.size) >= 0.85;
+}
+
+export function buildPublicJobDescriptionParts(job) {
+  const descriptionParts = descriptionBlocks(job.description || job.jobDescription);
+  const supplementalParts = [
+    ...descriptionBlocks(job.responsibilities),
+    ...descriptionBlocks(job.requirements),
+  ];
+  const usedSupplemental = new Set();
+
+  const mergedParts = [];
+  for (const part of descriptionParts) {
+    if (mergedParts.some(existing => sameDescriptionBlock(existing, part))) continue;
+    const matchIndex = supplementalParts.findIndex((supplemental, index) =>
+      !usedSupplemental.has(index) && sameDescriptionBlock(part, supplemental));
+    if (matchIndex === -1) {
+      mergedParts.push(part);
+      continue;
+    }
+    usedSupplemental.add(matchIndex);
+    mergedParts.push(supplementalParts[matchIndex]);
+  }
+
+  for (let index = 0; index < supplementalParts.length; index++) {
+    if (usedSupplemental.has(index)) continue;
+    const part = supplementalParts[index];
+    if (mergedParts.some(existing => sameDescriptionBlock(existing, part))) continue;
+    const normalizedPart = normalizedDescriptionBlock(part);
+    const normalizedMerged = normalizedDescriptionBlock(mergedParts.join(' '));
+    if (normalizedPart.length >= 40 && normalizedMerged.includes(normalizedPart)) continue;
+    mergedParts.push(part);
+  }
+
+  return mergedParts;
+}
+
 function trimAtWord(text, limit) {
   if (text.length <= limit) return text;
   const prefix = text.slice(0, limit - 1);
