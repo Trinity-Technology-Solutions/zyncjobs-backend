@@ -1,7 +1,7 @@
 import express from 'express';
 import { injectJobListingResults, JOB_LISTING_RESULTS_MARKER } from '../utils/jobListingHtml.js';
 import { advancedJobSearch } from '../services/advancedSearchService.js';
-import { buildPublicJobDescriptionParts, buildPublicJobSeo, toPublicJob } from '../utils/publicJob.js';
+import { buildPublicJobAddress, buildPublicJobBaseSalary, buildPublicJobDescriptionParts, buildPublicJobSeo, toPublicJob } from '../utils/publicJob.js';
 import { Op } from 'sequelize';
 import fs from 'fs';
 import path from 'path';
@@ -44,6 +44,8 @@ function buildJobPosting(job, url, description) {
     'Full-time': 'FULL_TIME', 'Part-time': 'PART_TIME', Contract: 'CONTRACTOR',
     Freelance: 'CONTRACTOR', Internship: 'INTERN', Temporary: 'TEMPORARY',
   }[job.jobType];
+  const jobLocation = buildPublicJobAddress(job);
+  const baseSalary = buildPublicJobBaseSalary(job);
   return {
     '@context': 'https://schema.org',
     '@type': 'JobPosting',
@@ -59,8 +61,9 @@ function buildJobPosting(job, url, description) {
       jobLocationType: 'TELECOMMUTE',
       applicantLocationRequirements: { '@type': 'Country', name: country },
     } : {
-      jobLocation: { '@type': 'Place', address: { '@type': 'PostalAddress', addressLocality: location, addressCountry: country } },
+      jobLocation,
     }),
+    ...(baseSalary ? { baseSalary } : {}),
   };
 }
 

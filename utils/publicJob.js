@@ -77,6 +77,10 @@ function sameDescriptionBlock(left, right) {
   return sharedWords / Math.max(leftWords.size, rightWords.size) >= 0.85;
 }
 
+function isUnfinishedPossessive(value) {
+  return /[\p{L}\p{N}]+['’]s$/u.test(plainText(value));
+}
+
 export function buildPublicJobDescriptionParts(job) {
   const descriptionParts = descriptionBlocks(job.description || job.jobDescription);
   const supplementalParts = [
@@ -101,8 +105,12 @@ export function buildPublicJobDescriptionParts(job) {
   for (let index = 0; index < supplementalParts.length; index++) {
     if (usedSupplemental.has(index)) continue;
     const part = supplementalParts[index];
-    if (mergedParts.some(existing => sameDescriptionBlock(existing, part))) continue;
     const normalizedPart = normalizedDescriptionBlock(part);
+    if (
+      isUnfinishedPossessive(part) &&
+      mergedParts.some(existing => normalizedDescriptionBlock(existing).startsWith(`${normalizedPart} `))
+    ) continue;
+    if (mergedParts.some(existing => sameDescriptionBlock(existing, part))) continue;
     const normalizedMerged = normalizedDescriptionBlock(mergedParts.join(' '));
     if (normalizedPart.length >= 40 && normalizedMerged.includes(normalizedPart)) continue;
     mergedParts.push(part);
@@ -129,4 +137,54 @@ export function buildPublicJobSeo(job) {
   const details = [jobType, workSetting, experience].filter(Boolean).join(', ');
   const description = 'Apply for the ' + jobTitle + ' role at ' + company + locationPhrase + '.' + (details ? ' ' + details + '.' : '');
   return { title: jobTitle + locationPhrase + ' | ' + company, description: trimAtWord(description, 160) };
+}
+
+export function buildPublicJobBaseSalary(job) {
+  const salary = job.salary && typeof job.salary === 'object' ? job.salary : {};
+  const min = Number(job.salaryMin ?? salary.min);
+  const max = Number(job.salaryMax ?? salary.max);
+  const hasMin = Number.isFinite(min) && min > 0;
+  const hasMax = Number.isFinite(max) && max > 0;
+  const currency = String(job.currency || salary.currency || '').trim().toUpperCase();
+  if ((!hasMin && !hasMax) || !currency) return null;
+
+  const value = hasMin && hasMax && min !== max
+    ? { minValue: min, maxValue: max }
+    : { value: hasMin ? min : max };
+  const period = String(job.payRate || salary.period || '').toLowerCase();
+  const unitText = /hour/.test(period) ? 'HOUR'
+    : /day/.test(period) ? 'DAY'
+    : /week/.test(period) ? 'WEEK'
+    : /month/.test(period) ? 'MONTH'
+    : /year|annual|annum/.test(period) ? 'YEAR'
+    : undefined;
+
+  return {
+    '@type': 'MonetaryAmount',
+    currency,
+    value: {
+      '@type': 'QuantitativeValue',
+      ...value,
+      ...(unitText ? { unitText } : {}),
+    },
+  };
+}
+
+export function buildPublicJobAddress(job) {
+  const country = String(job.country || '').trim();
+  const location = String(job.location || '').trim();
+  if (!country || !location) return null;
+
+  const addressRegion = String(job.addressRegion || job.region || job.state || (
+    /^(?:india|in)$/i.test(country) && /\bchennai\b/i.test(location) ? 'Tamil Nadu' : ''
+  )).trim();
+  return {
+    '@type': 'Place',
+    address: {
+      '@type': 'PostalAddress',
+      addressLocality: location,
+      addressCountry: /^(?:india|in)$/i.test(country) ? 'IN' : country,
+      ...(addressRegion ? { addressRegion } : {}),
+    },
+  };
 }

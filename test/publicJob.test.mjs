@@ -1,6 +1,6 @@
 ﻿import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildPublicJobDescriptionParts, buildPublicJobSeo, toPublicJob } from '../utils/publicJob.js';
+import { buildPublicJobAddress, buildPublicJobBaseSalary, buildPublicJobDescriptionParts, buildPublicJobSeo, toPublicJob } from '../utils/publicJob.js';
 
 test('public job responses include role details and exclude recruiter and internal form data', () => {
   const raw = {
@@ -64,4 +64,50 @@ test('structured job requirements replace near-duplicate typo blocks', () => {
 
   assert.ok(parts.includes(correctRequirement));
   assert.ok(!parts.includes('to 5 years experience supporting senior management or a CEO.'));
+});
+
+test('unfinished possessive fragments are omitted when the full sentence is already present', () => {
+  const parts = buildPublicJobDescriptionParts({
+    description: '<p>Track CEO’s tasks, deadlines and follow-ups.</p>',
+    responsibilities: 'Track CEO’s',
+  });
+
+  assert.deepEqual(parts, ['Track CEO’s tasks, deadlines and follow-ups.']);
+});
+
+test('monthly salary data is represented as JobPosting baseSalary', () => {
+  assert.deepEqual(buildPublicJobBaseSalary({
+    salaryMin: 30000,
+    salaryMax: 30000,
+    currency: 'INR',
+    payRate: 'per month',
+  }), {
+    '@type': 'MonetaryAmount',
+    currency: 'INR',
+    value: {
+      '@type': 'QuantitativeValue',
+      value: 30000,
+      unitText: 'MONTH',
+    },
+  });
+});
+
+test('baseSalary is omitted when a job has no disclosed amount', () => {
+  assert.equal(buildPublicJobBaseSalary({
+    currency: 'USD',
+    payRate: 'per month',
+    salary: { min: null, max: null, currency: 'USD' },
+  }), null);
+});
+
+test('Indian Chennai jobs use ISO country and state region in their posting address', () => {
+  assert.deepEqual(buildPublicJobAddress({ country: 'India', location: 'Saidapet, Chennai' }), {
+    '@type': 'Place',
+    address: {
+      '@type': 'PostalAddress',
+      addressLocality: 'Saidapet, Chennai',
+      addressCountry: 'IN',
+      addressRegion: 'Tamil Nadu',
+    },
+  });
 });
