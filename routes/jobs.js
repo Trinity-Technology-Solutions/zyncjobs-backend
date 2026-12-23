@@ -1,4 +1,5 @@
 import express from 'express';
+import { getPublicRelatedJobs } from '../services/publicRelatedJobs.js';
 import { buildPublicJobSeo, toPublicJob } from '../utils/publicJob.js';
 import { body, validationResult } from 'express-validator';
 import multer from 'multer';
@@ -81,7 +82,8 @@ router.get('/slug/:slug', async (req, res) => {
     const job = await Job.findOne({ where: { slug: req.params.slug, isActive: true } });
     if (!job) return res.status(404).json({ error: 'Job not found' });
     const jobJson = toPublicJob(job);
-    res.json({ ...jobJson, seo: buildPublicJobSeo(jobJson), companyLogo: await getCompanyLogo(job.company, job.companyLogo, job.companyId), jobHeaderImage: jobJson.jobHeaderImage || getJobHeaderImage(job.jobTitle, job.skills || []), salary: { min: jobJson.salaryMin, max: jobJson.salaryMax, currency: jobJson.currency || 'USD' } });
+    const relatedJobs = await getPublicRelatedJobs(job).catch(() => []);
+    res.json({ ...jobJson, relatedJobs, seo: buildPublicJobSeo(jobJson), companyLogo: await getCompanyLogo(job.company, job.companyLogo, job.companyId), jobHeaderImage: jobJson.jobHeaderImage || getJobHeaderImage(job.jobTitle, job.skills || []), salary: { min: jobJson.salaryMin, max: jobJson.salaryMax, currency: jobJson.currency || 'USD' } });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }

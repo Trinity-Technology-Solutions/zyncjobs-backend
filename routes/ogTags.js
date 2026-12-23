@@ -1,4 +1,5 @@
 import express from 'express';
+import { getPublicRelatedJobs } from '../services/publicRelatedJobs.js';
 import { hasJobListingResultsSlot, injectJobListingResults } from '../utils/jobListingHtml.js';
 import { advancedJobSearch } from '../services/advancedSearchService.js';
 import { buildPublicJobAddress, buildPublicJobBaseSalary, buildPublicJobDescriptionParts, buildPublicJobSeo, publicProfileText, toPublicJob } from '../utils/publicJob.js';
@@ -406,21 +407,10 @@ router.get('/jobs/:slug', async (req, res) => {
   ${schema}
 `;
 
-    const relatedJobs = await Job.findAll({
-      attributes: ['slug', 'jobTitle', 'title'],
-      where: {
-        company: job.company, isActive: true, status: 'approved',
-        slug: { [Op.ne]: null },
-        id: { [Op.ne]: job.id },
-        [Op.or]: [{ applicationDeadline: null }, { applicationDeadline: { [Op.gte]: new Date() } }],
-      },
-      order: [['updatedAt', 'DESC']],
-      limit: 4,
-    }).catch(() => []);
+    const relatedJobs = await getPublicRelatedJobs(job).catch(() => []);
     const companyLink = job.company ? '<a href="/company-details?company=' +
       encodeURIComponent(job.company) + '">' + escapeHtml(job.company) + '</a>' : '';
-    const relatedLinks = relatedJobs.filter(related => related.slug && (related.jobTitle || related.title))
-      .map(related => '<li><a href="/jobs/' + encodeURIComponent(related.slug) + '">' +
+    const relatedLinks = relatedJobs.map(related => '<li><a href="/jobs/' + encodeURIComponent(related.slug) + '">' +
         escapeHtml(related.jobTitle || related.title) + '</a></li>').join('');
     const relatedSection = relatedLinks ? '<section class="mt-4"><h2>More jobs at ' +
       escapeHtml(company) + '</h2><ul>' + relatedLinks + '</ul></section>' : '';
