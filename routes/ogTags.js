@@ -1,6 +1,6 @@
 import express from 'express';
 import { getPublicRelatedJobs } from '../services/publicRelatedJobs.js';
-import { hasJobListingResultsSlot, injectJobListingResults } from '../utils/jobListingHtml.js';
+import { hasJobListingResultsSlot, injectJobListingResults, injectCategorySeo } from '../utils/jobListingHtml.js';
 import { advancedJobSearch } from '../services/advancedSearchService.js';
 import { buildPublicJobAddress, buildPublicJobBaseSalary, buildPublicJobDescriptionParts, buildPublicJobSeo, publicProfileText, toPublicJob } from '../utils/publicJob.js';
 import { Op } from 'sequelize';
@@ -229,7 +229,10 @@ router.get(['/job-listings', '/seo-pages/job-listings.html', '/seo/job-listings/
       readListingTemplate(),
       advancedJobSearch({ query, location, category, limit: 20 }),
     ]);
-    const html = injectJobListingResults(template, jobs, category);
+    let html = injectJobListingResults(template, jobs, category);
+    if (category && !location && jobs.length) {
+      html = injectCategorySeo(html, category, getPublicSiteOrigin());
+    }
     setPublicAppPolicy(res);
     res.set('Cache-Control', 'public, max-age=0, s-maxage=60');
     return res.type('html').send(html);
@@ -385,6 +388,18 @@ router.get('/jobs/:slug', async (req, res) => {
     const schema = jobPosting
       ? '<script type="application/ld+json">' + JSON.stringify(jobPosting).replace(/</g, '\\u003c') + '</script>'
       : '';
+    const breadcrumb = {
+      '@context': 'https://schema.org',
+      '@type': 'BreadcrumbList',
+      itemListElement: [
+        { '@type': 'ListItem', position: 1, name: 'Home', item: new URL('/', frontendUrl).href },
+        { '@type': 'ListItem', position: 2, name: 'Jobs', item: new URL('/job-listings', frontendUrl).href },
+        { '@type': 'ListItem', position: 3, name: jobTitle, item: jobUrl },
+      ],
+    };
+    const breadcrumbSchema = jobPosting
+      ? '<script type="application/ld+json">' + JSON.stringify(breadcrumb).replace(/</g, '\\u003c') + '</script>'
+      : '';
     const metadata = `
   <title>${escapeHtml(previewTitle)}</title>
   <meta name="description" content="${escapeHtml(previewDescription)}">
@@ -404,7 +419,7 @@ router.get('/jobs/:slug', async (req, res) => {
   <meta name="twitter:description" content="${escapeHtml(previewDescription)}">
   <meta name="twitter:image" content="${escapeHtml(ogImage)}">
   <link rel="canonical" href="${escapeHtml(jobUrl)}">
-  ${schema}
+  ${schema}${breadcrumbSchema}
 `;
 
     const relatedJobs = await getPublicRelatedJobs(job).catch(() => []);
