@@ -23,6 +23,7 @@ import { fileURLToPath } from 'url';
 import vectorService from '../services/vectorService.js';
 import { withCache, cacheDelPattern } from '../services/redisService.js';
 import { geocodeLocation } from '../utils/geocode.js';
+import { resolveEmployerJobScope } from '../utils/employerJobScope.js';
 import { formatDescriptionWithBullets } from '../server.js';
 import JobRefreshService from '../services/jobRefreshService.js';
 import JobAlertService from '../services/jobAlertService.js';
@@ -419,37 +420,37 @@ router.get('/employer/email/:email', authenticateToken, async (req, res) => {
     const employerEmail = req.params.email.trim().toLowerCase();
     const callerEmail = String(req.user.email || '').trim().toLowerCase();
     const isAdmin = ['admin', 'super_admin'].includes(req.user.role);
+    const [callerMembership, requestedMembership] = await Promise.all([
+      TeamMember.findOne({ where: { memberEmail: { [Op.iLike]: callerEmail } } }),
+      TeamMember.findOne({ where: { memberEmail: { [Op.iLike]: employerEmail } } }),
+    ]);
+    const accessScope = resolveEmployerJobScope({
+      callerEmail,
+      requestedEmail: employerEmail,
+      callerMembership,
+      requestedMembership,
+      isAdmin,
+    });
 
-    if (!isAdmin && callerEmail !== employerEmail) {
-      const membership = await TeamMember.findOne({
-        where: { memberEmail: callerEmail, employerId: employerEmail, status: 'active' },
-      });
-      if (!membership || membership.role === 'Viewer') {
-        return res.status(403).json({ error: 'Employer access required' });
-      }
+    if (!accessScope.authorized) {
+      return res.status(403).json({ error: 'Employer access required' });
     }
     res.set('Cache-Control', 'private, no-store');
 
-    // For team members: auto-resolve to owner email
-    const teamRecord = await TeamMember.findOne({
-      where: { memberEmail: employerEmail.toLowerCase() }
-    });
-
-    // View Only users see no jobs
-    if (await isViewOnlyUser(employerEmail.toLowerCase())) {
+    // View-only roles must never receive job details, even when requesting owner email.
+    if (await isViewOnlyUser(callerEmail)) {
       return res.json([]);
     }
 
-    const isOwner = !teamRecord || teamRecord.role === 'Owner' || teamRecord.memberEmail.toLowerCase() === teamRecord.employerId.toLowerCase();
-
     // Determine ALL company-wide emails to use for analytics (only if owner)
-    const ownerEmailAddr = teamRecord?.employerId || employerEmail;
+    const isOwner = accessScope.isCompanyOwner;
+    const ownerEmailAddr = accessScope.ownerEmail;
     
-    let jobEmailsToQuery = [employerEmail.toLowerCase()];
+    let jobEmailsToQuery = [callerEmail];
     if (isOwner) {
       // Get all team member emails for this owner
       const teamMembers = await TeamMember.findAll({
-        where: { employerId: ownerEmailAddr },
+        where: { employerId: { [Op.iLike]: ownerEmailAddr } },
         attributes: ['memberEmail'],
         raw: true
       });
@@ -468,13 +469,16 @@ router.get('/employer/email/:email', authenticateToken, async (req, res) => {
     } else {
       // Team member: show only their own posted jobs OR jobs assigned to them
       whereClause[Op.or] = [
-        { employerEmail: { [Op.iLike]: employerEmail } },
-        { assignedTo: { [Op.iLike]: employerEmail } }
+        { employerEmail: { [Op.iLike]: callerEmail } },
+        { assignedTo: { [Op.iLike]: callerEmail } }
       ];
     }
 
     const { assignedTo } = req.query;
     if (assignedTo) {
+      if (!isOwner && assignedTo.trim().toLowerCase() !== callerEmail) {
+        return res.status(403).json({ error: 'Cannot view jobs assigned to another team member' });
+      }
       whereClause.assignedTo = assignedTo;
     }
 
@@ -497,7 +501,7 @@ router.get('/employer/email/:email', authenticateToken, async (req, res) => {
       const emailConditions = jobEmailsToQuery.map(email => ({ employerEmail: { [Op.iLike]: email } }));
       orConditions.push(...emailConditions);
     } else {
-      orConditions.push({ employerEmail: { [Op.iLike]: employerEmail } });
+      orConditions.push({ employerEmail: { [Op.iLike]: callerEmail } });
     }
 
     if (allValidUuidJobIds.length > 0) {
