@@ -694,68 +694,72 @@ router.post('/login', loginLimiter, async (req, res) => {
       ? expiryDays - daysSinceChange : null;
     // ─────────────────────────────────────────────────────────────────────────
 
-    // Load full profile data from Profile collection
+    // Candidate profile data belongs to the candidate portal.
     let profileData = {};
     try {
-      const Profile = (await import('../models/Profile.js')).default;
-      const { Op } = await import('sequelize');
-      const profile = await Profile.findOne({ 
-        where: {
-          [Op.or]: [
-            { userId: user.id },
-            { email: user.email }
-          ]
-        }
-      });
-      if (profile) {
-        const p = profile.toJSON();
-        // Parse TEXT fields that store JSON
-        const jsonTextFields = [
-          'employment','projects','internships','languages','awards',
-          'clubsCommittees','competitiveExams','academicAchievements',
-          'careerPreferences','educationCollege','educationClass12','educationClass10'
-        ];
-        jsonTextFields.forEach(f => {
-          if (p[f] && typeof p[f] === 'string') {
-            try { p[f] = JSON.parse(p[f]); } catch { /* leave as-is */ }
+      const usesCandidateProfile = user.role === 'candidate' &&
+        req.body.portal !== 'employer' && req.body.portal !== 'admin';
+      if (usesCandidateProfile) {
+        const Profile = (await import('../models/Profile.js')).default;
+        const { Op } = await import('sequelize');
+        const profile = await Profile.findOne({ 
+          where: {
+            [Op.or]: [
+              { userId: user.id },
+              { email: user.email }
+            ]
           }
         });
-        profileData = {
-          profilePhoto: p.profilePhoto,
-          profileFrame: p.profileFrame,
-          coverPhoto: p.coverPhoto,
-          skills: p.skills,
-          title: p.title,
-          jobTitle: p.jobTitle,
-          location: p.location,
-          phone: p.phone,
-          name: p.name,
-          profileSummary: p.profileSummary,
-          employment: p.employment,
-          projects: p.projects,
-          internships: p.internships,
-          languages: p.languages,
-          awards: p.awards,
-          clubsCommittees: p.clubsCommittees,
-          competitiveExams: p.competitiveExams,
-          academicAchievements: p.academicAchievements,
-          careerPreferences: p.careerPreferences,
-          educationCollege: p.educationCollege,
-          educationClass12: p.educationClass12,
-          educationClass10: p.educationClass10,
-          resume: p.resume,
-          resumeUrl: p.resumeUrl,
-          gender: p.gender,
-          birthday: p.birthday,
-          openToWork: p.openToWork,
-          visibilityStatus: p.visibilityStatus,
-          profileVisibility: p.profileVisibility,
-          certifications: p.certifications,
-        };
-        // Remove undefined/null keys so they don't overwrite good user data
-        Object.keys(profileData).forEach(k => {
-          if (profileData[k] === null || profileData[k] === undefined) delete profileData[k];
-        });
+        if (profile) {
+          const p = profile.toJSON();
+          // Parse TEXT fields that store JSON
+          const jsonTextFields = [
+            'employment','projects','internships','languages','awards',
+            'clubsCommittees','competitiveExams','academicAchievements',
+            'careerPreferences','educationCollege','educationClass12','educationClass10'
+          ];
+          jsonTextFields.forEach(f => {
+            if (p[f] && typeof p[f] === 'string') {
+              try { p[f] = JSON.parse(p[f]); } catch { /* leave as-is */ }
+            }
+          });
+          profileData = {
+            profilePhoto: p.profilePhoto,
+            profileFrame: p.profileFrame,
+            coverPhoto: p.coverPhoto,
+            skills: p.skills,
+            title: p.title,
+            jobTitle: p.jobTitle,
+            location: p.location,
+            phone: p.phone,
+            name: p.name,
+            profileSummary: p.profileSummary,
+            employment: p.employment,
+            projects: p.projects,
+            internships: p.internships,
+            languages: p.languages,
+            awards: p.awards,
+            clubsCommittees: p.clubsCommittees,
+            competitiveExams: p.competitiveExams,
+            academicAchievements: p.academicAchievements,
+            careerPreferences: p.careerPreferences,
+            educationCollege: p.educationCollege,
+            educationClass12: p.educationClass12,
+            educationClass10: p.educationClass10,
+            resume: p.resume,
+            resumeUrl: p.resumeUrl,
+            gender: p.gender,
+            birthday: p.birthday,
+            openToWork: p.openToWork,
+            visibilityStatus: p.visibilityStatus,
+            profileVisibility: p.profileVisibility,
+            certifications: p.certifications,
+          };
+          // Remove undefined/null keys so they don't overwrite good user data
+          Object.keys(profileData).forEach(k => {
+            if (profileData[k] === null || profileData[k] === undefined) delete profileData[k];
+          });
+        }
       }
     } catch (err) {
       console.log('Profile load error:', err.message);
@@ -816,13 +820,9 @@ router.post('/login', loginLimiter, async (req, res) => {
     }
 
     const resolvedCompany = teamMemberData?.companyName || user.companyName || user.company || '';
-    // For dual-role accounts logging in via employer portal, use profile name
-    const resolvedName = (effectiveRole === 'employer')
-      ? (profileData.name || user.name)
-      : (['admin', 'super_admin', 'manager'].includes(user.role) ? user.name : (profileData.name || user.name));
+    const resolvedName = effectiveRole === 'candidate' ? (profileData.name || user.name) : user.name;
     const userResponse = {
       id: user.id,
-      name: resolvedName,
       email: user.email,
       userType: effectiveRole,
       phone: profileData.phone || user.phone,
@@ -844,7 +844,8 @@ router.post('/login', loginLimiter, async (req, res) => {
       extraRoles: Array.isArray(user.extraRoles) ? user.extraRoles : [],
       plan: user.plan || 'free',
       ...(passwordExpiresIn !== null && { passwordExpiresIn, shouldChangePassword: true }),
-      ...profileData
+      ...profileData,
+      name: resolvedName
     };
 
     // Set refresh token as HTTP-only cookie

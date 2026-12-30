@@ -163,16 +163,26 @@ router.get('/google-meet/callback', async (req, res) => {
       googleMeetRefreshToken: tokens.refresh_token || user.googleMeetRefreshToken || null
     });
     console.log('✅ Google Meet tokens saved for user:', user.id);
-    const frontendUrl = process.env.FRONTEND_URL?.split(',')[0]?.trim() || 'http://localhost:5173';
-    res.redirect(`${frontendUrl}/dashboard?googleMeetConnected=true`);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.send(joinPage(
+      'Google Account Connected',
+      'Return to the original Schedule Interview window to generate your Google Meet link.',
+      'You can close this window if it does not close automatically.'
+    ).replace('</body>', '<script src="./complete.js"></script></body>'));
   } catch (error) {
     console.error('Google Meet callback error:', error.message);
     res.status(500).send('OAuth failed: ' + error.message);
   }
 });
 
+// Same-origin script permitted by the API Content Security Policy.
+router.get('/google-meet/complete.js', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.type('application/javascript').send('window.close();');
+});
+
 // GET /api/meetings/google-meet/status - Check the signed-in HR account's Google access
-router.get('/google-meet/status', authenticateToken, requireRole(['employer', 'recruiter', 'admin']), async (req, res) => {
+router.get('/google-meet/status', authenticateToken, requireRole(['employer', 'recruiter', 'admin', 'super_admin']), async (req, res) => {
   try {
     const employerId = req.user.id;
     if (meetingService.isServiceAccountConfigured() && meetingService.resolveImpersonateEmail(req.user.email)) {
@@ -186,7 +196,7 @@ router.get('/google-meet/status', authenticateToken, requireRole(['employer', 'r
 });
 
 // Create meeting (supports both Zoom and Google Meet)
-router.post('/create', authenticateToken, requireRole(['employer', 'recruiter', 'admin']), async (req, res) => {
+router.post('/create', authenticateToken, requireRole(['employer', 'recruiter', 'admin', 'super_admin']), async (req, res) => {
   try {
     const { platform, topic, start_time, duration, description } = req.body;
     
